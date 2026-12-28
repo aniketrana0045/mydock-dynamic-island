@@ -1,4 +1,6 @@
 ## Installation
+<img width="2557" height="1599" alt="image" src="https://github.com/user-attachments/assets/edfc476d-19b3-4275-a979-7eac2114b29f" />
+FIRST MAKE SURE THAT SMART APP CONTROL IN WINDOW SECURITY IS TURNED OFF , SO IT WILL NOT INTERFARE WITH DYNAMIC ISLAND
 
 1. Download or clone this repository.
 2. Extract the complete project folder if downloaded as a ZIP.

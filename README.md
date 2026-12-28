@@ -5,7 +5,13 @@
 3. Open the folder containing `Dock_64.exe`.
 4. Run `Dock_64.exe`.
 5. <img width="2559" height="1593" alt="image" src="https://github.com/user-attachments/assets/bcf92207-4c8e-47a7-8cbe-1ccd8490f4a2" />
-<img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/7179c9c2-d339-461d-a217-1bc3239855b7" />
+6. after this right click icon tray empety space and select preference
+7. <img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/2f656c1c-ca71-4896-82a9-a416a401936f" />
+8.to automatic start on boot
+9. <img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/7179c9c2-d339-461d-a217-1bc3239855b7" />
+10.to edit top left logo
+   <img width="2559" height="1599" alt="image" src="https://github.com/user-attachments/assets/f3505459-605c-4176-95d9-88fdfbfad7b1" />
+ there you can select any png file you want to display at top left
 
 # MyDockFinder & Dynamic Island for Windows
 

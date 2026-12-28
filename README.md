@@ -5,7 +5,7 @@
 3. Open the folder containing `Dock_64.exe`.
 4. Run `Dock_64.exe`.
 5. <img width="2559" height="1593" alt="image" src="https://github.com/user-attachments/assets/bcf92207-4c8e-47a7-8cbe-1ccd8490f4a2" />
-6. after this right click icon tray empety space and select preference
+6. after this right click icon tray empty space and select preference
 7. <img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/2f656c1c-ca71-4896-82a9-a416a401936f" />
 8.to automatic start on boot
 9. <img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/7179c9c2-d339-461d-a217-1bc3239855b7" />
@@ -62,6 +62,9 @@ A macOS and iOS-inspired Windows desktop customization project that integrates M
 - Quick application search using `Ctrl + Alt + Space`.
 
 ### System Integration
+<img width="2558" height="1599" alt="image" src="https://github.com/user-attachments/assets/fba9a893-fd73-407b-a452-fcf1eced011d" />
+<img width="2559" height="1599" alt="image" src="https://github.com/user-attachments/assets/25310dc7-3c5c-42f6-9f4c-401fa04db58f" />
+<img width="2559" height="1599" alt="image" src="https://github.com/user-attachments/assets/0c995ed7-08f6-437e-983e-22c528f794f8" />
 
 - Bluetooth connection notifications.
 - Bluetooth device battery indicators when available.

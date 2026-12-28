@@ -1,3 +1,12 @@
+## Installation
+
+1. Download or clone this repository.
+2. Extract the complete project folder if downloaded as a ZIP.
+3. Open the folder containing `Dock_64.exe`.
+4. Run `Dock_64.exe`.
+5. <img width="2559" height="1593" alt="image" src="https://github.com/user-attachments/assets/bcf92207-4c8e-47a7-8cbe-1ccd8490f4a2" />
+<img width="2559" height="1595" alt="image" src="https://github.com/user-attachments/assets/7179c9c2-d339-461d-a217-1bc3239855b7" />
+
 # MyDockFinder & Dynamic Island for Windows
 
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)
@@ -20,7 +29,11 @@ A macOS and iOS-inspired Windows desktop customization project that integrates M
 
 ### Music & Media
 
+
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/23e900ee-964e-45a3-a740-b2702d8dc464" />
 <img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/b68f5f74-5f36-46d2-9aa1-f3b266febd8c" />
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/c5572d19-7af8-46c7-a835-a2ac15c5191c" />
+
 
 - Real-time music playback controls.
 - Album artwork and adaptive visualizer colors.
@@ -30,6 +43,11 @@ A macOS and iOS-inspired Windows desktop customization project that integrates M
 - Support for Windows-compatible media sessions.
 
 ### Productivity
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/a73af3b7-9c73-433f-ae5d-3a3d543a19b2" />
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/ce55cad3-90dd-42b0-bd03-bd4eda9b1f74" />
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/6ced4546-e19f-4f52-885b-113a31c247bb" />
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/89279127-7f11-4a3e-b000-722dd6533945" />
+<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/2c7e3d69-2760-40c7-8cf0-72ef7a980cba" />
 
 - Countdown timer with interactive progress indicators.
 - Custom alarms with recurring weekday support.
@@ -53,12 +71,8 @@ A macOS and iOS-inspired Windows desktop customization project that integrates M
 - Integrated launcher for both MyDockFinder and Dynamic Island.
 - Portable folder-based architecture.
 
-## Installation
 
-1. Download or clone this repository.
-2. Extract the complete project folder if downloaded as a ZIP.
-3. Open the folder containing `Dock_64.exe`.
-4. Run `Dock_64.exe`.
+
 
 The integrated launcher is designed to start both MyDockFinder and Dynamic Island automatically.
 
@@ -106,13 +120,6 @@ MyDockFinder & Dynamic Island/
 └── config.ini
 ```
 
-## Building from Source
-
-To rebuild the Dynamic Island component, open PowerShell inside the Dynamic Island folder and execute:
-
-```powershell
-.\Build.ps1
-```
 
 The build uses the Windows .NET Framework compiler without requiring additional package downloads.
 

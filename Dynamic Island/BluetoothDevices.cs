@@ -24,18 +24,37 @@ namespace DockIsland
         }
     }
 
+    sealed class BluetoothConnectionChange
+    {
+        public readonly BluetoothAccessory Device;
+        public readonly bool Connected;
+
+        public BluetoothConnectionChange(BluetoothAccessory device, bool connected)
+        {
+            Device = device;
+            Connected = connected;
+        }
+    }
+
     sealed class BluetoothConnections
     {
-        HashSet<string> previouslyConnected;
+        Dictionary<string, BluetoothAccessory> previouslyConnected;
 
-        public List<BluetoothAccessory> Update(IEnumerable<BluetoothAccessory> devices)
+        public List<BluetoothConnectionChange> Update(IEnumerable<BluetoothAccessory> devices)
         {
             var snapshot = devices.GroupBy(device => device.Id, StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.OrderByDescending(device => device.Battery.HasValue).First()).ToList();
-            var connected = previouslyConnected == null ? new List<BluetoothAccessory>()
-                : snapshot.Where(device => !previouslyConnected.Contains(device.Id)).ToList();
-            previouslyConnected = new HashSet<string>(snapshot.Select(device => device.Id), StringComparer.OrdinalIgnoreCase);
-            return connected;
+                .ToDictionary(group => group.Key, group => group.OrderByDescending(device => device.Battery.HasValue).First(),
+                    StringComparer.OrdinalIgnoreCase);
+            var changes = new List<BluetoothConnectionChange>();
+            if (previouslyConnected != null)
+            {
+                changes.AddRange(previouslyConnected.Values.Where(device => !snapshot.ContainsKey(device.Id))
+                    .Select(device => new BluetoothConnectionChange(device, false)));
+                changes.AddRange(snapshot.Values.Where(device => !previouslyConnected.ContainsKey(device.Id))
+                    .Select(device => new BluetoothConnectionChange(device, true)));
+            }
+            previouslyConnected = snapshot;
+            return changes;
         }
 
         public void Reset() { previouslyConnected = null; }

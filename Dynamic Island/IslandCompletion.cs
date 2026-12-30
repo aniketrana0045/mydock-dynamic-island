@@ -94,7 +94,8 @@ namespace DockIsland
             completionBanner = new Border { Background = Surface, BorderBrush = Paint("#272727"), BorderThickness = new Thickness(1),
                 Padding = new Thickness(11, 7, 9, 7), CornerRadius = new CornerRadius(29), Child = row,
                 Visibility = Visibility.Collapsed };
-            overlayRoot.Children.Add(completionBanner);
+            Grid.SetColumn(completionBanner, 1);
+            alertLayout.Children.Add(completionBanner);
         }
 
         static Button CompletionButton(string path, string label, Brush ink, Brush fill, Action action)
@@ -141,14 +142,14 @@ namespace DockIsland
         void PresentCompletion(CompletionNotice notice)
         {
             PrepareIslandTransition();
-            FinishBluetoothBanner();
-            FinishLevelBanner();
             if (currentCompletion == null) completionFocus = IsKeyboardFocusWithin ? Keyboard.FocusedElement : null;
             currentCompletion = notice;
             completionTitle.Text = currentCompletion.Label;
             repeatTimerButton.Visibility = currentCompletion.RepeatDuration.HasValue ? Visibility.Visible : Visibility.Collapsed;
             shell.Visibility = Visibility.Collapsed;
-            completionBanner.Visibility = Visibility.Visible;
+            completionBanner.Visibility = chargingShown ? Visibility.Collapsed : Visibility.Visible;
+            alertLayout.Visibility = Visibility.Visible;
+            RenderAlertActivities();
             ResizeIsland(requestedWidth);
             if (!notice.Silent) StartCompletionPlayback(notice.RepeatDuration.HasValue);
         }
@@ -160,7 +161,9 @@ namespace DockIsland
             CancelCompletionPlayback();
             currentCompletion = null;
             completionBanner.Visibility = Visibility.Collapsed;
-            shell.Visibility = Visibility.Visible;
+            if (!ShowingAlertBubbles) alertLayout.Visibility = Visibility.Collapsed;
+            shell.Visibility = ShowingAlertBubbles ? Visibility.Collapsed : Visibility.Visible;
+            RenderAlertActivities();
             ResizeIsland(requestedWidth);
             if (completionFocus != null && IsActive) Keyboard.Focus(completionFocus);
             completionFocus = null;

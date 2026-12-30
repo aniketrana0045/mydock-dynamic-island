@@ -239,7 +239,6 @@ namespace DockIsland
             if (record.instrumental) return null;
             var document = LyricsDocument.Parse(record.syncedLyrics ?? "");
             if (!document.Timed) document = LyricsDocument.Parse(record.plainLyrics ?? "");
-            document.Credit = "Lyrics from LRCLIB";
             return document.Lines.Count > 0 ? document : null;
         }
 
@@ -506,6 +505,11 @@ namespace DockIsland
         void OpenLyrics()
         {
             if (track == null) return;
+            if (ShowingCallMediaPlayer || ShowingCallTools)
+            {
+                OpenCallLyrics();
+                return;
+            }
             lyricsReturnToMusic = expanded && page == "Music";
             ShowPlayer(true, true);
             UpdateLyrics();
@@ -513,6 +517,13 @@ namespace DockIsland
 
         void BackFromLyrics()
         {
+            if (callLyricsMode)
+            {
+                PrepareIslandTransition();
+                EndCallLyrics();
+                RenderAlertActivities();
+                return;
+            }
             if (lyricsReturnToMusic) Expand(true, "Music");
             else ShowPlayer(true);
         }
@@ -544,7 +555,16 @@ namespace DockIsland
                 lyricsIdentity = null;
                 SetLyrics(null, "");
             }
-            if (track == null) return;
+            if (track == null)
+            {
+                if (!lyricsOpen) return;
+                lyricsBars.Paused = true;
+                SetLyricsControlAvailable(lyricsPlay, false);
+                SetLyricsControlAvailable(lyricsPrevious, false);
+                SetLyricsControlAvailable(lyricsNext, false);
+                UpdatePlaybackSlider(lyricsSeek, lyricsElapsed, lyricsRemaining);
+                return;
+            }
             if (lyricsIdentity == null && !testing && (track.Playing || lyricsOpen)) LookUpLyrics();
             if (!lyricsOpen) return;
             lyricsTitle.Text = track.Title;

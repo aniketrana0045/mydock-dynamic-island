@@ -97,15 +97,17 @@ namespace DockIsland
     sealed class IslandListScrollViewer : ScrollViewer
     {
         readonly Style scrollbarStyle;
-        readonly Func<bool> animate;
+        internal Func<bool> Animate { get; set; }
         readonly double wheelStep;
         long scrollFrame;
         double scrollPosition, scrollTarget, scrollVelocity;
 
+        public IslandListScrollViewer() : this(null, () => true, 100) { }
+
         internal IslandListScrollViewer(Style scrollbarStyle, Func<bool> animate, double wheelStep)
         {
             this.scrollbarStyle = scrollbarStyle;
-            this.animate = animate;
+            Animate = animate;
             this.wheelStep = wheelStep;
             UseLayoutRounding = false;
             PreviewMouseDown += delegate { StopScroll(); };
@@ -118,14 +120,14 @@ namespace DockIsland
         {
             base.OnApplyTemplate();
             var bar = GetTemplateChild("PART_VerticalScrollBar") as ScrollBar;
-            if (bar == null) return;
+            if (bar == null || scrollbarStyle == null) return;
             bar.Style = scrollbarStyle;
             bar.MinWidth = 0;
         }
 
         protected override void OnPreviewMouseWheel(MouseWheelEventArgs e)
         {
-            if (e.Handled || ScrollableHeight <= 0 || !animate() || !SystemParameters.ClientAreaAnimation)
+            if (e.Handled || ScrollableHeight <= 0 || !Animate() || !SystemParameters.ClientAreaAnimation)
             {
                 base.OnPreviewMouseWheel(e);
                 return;
@@ -151,7 +153,7 @@ namespace DockIsland
             double before = scrollPosition - scrollTarget;
             IslandWindow.StepScrollMotion(ref scrollPosition, ref scrollVelocity, scrollTarget, 15, elapsed);
             double remaining = scrollPosition - scrollTarget;
-            if (!animate() || !SystemParameters.ClientAreaAnimation || before * remaining < 0
+            if (!Animate() || !SystemParameters.ClientAreaAnimation || before * remaining < 0
                 || (Math.Abs(remaining) < .25 && Math.Abs(scrollVelocity) < 2))
             {
                 scrollPosition = scrollTarget;
@@ -162,7 +164,7 @@ namespace DockIsland
 
         double ClampOffset(double offset) { return Math.Max(0, Math.Min(offset, ScrollableHeight)); }
 
-        void StopScroll()
+        internal void StopScroll()
         {
             if (scrollFrame == 0) return;
             CompositionTarget.Rendering -= AnimateScroll;

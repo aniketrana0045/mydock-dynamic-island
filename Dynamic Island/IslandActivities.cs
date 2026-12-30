@@ -17,13 +17,22 @@ namespace DockIsland
         public static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(255, 154, 69));
         static readonly Brush Track = new SolidColorBrush(Color.FromRgb(64, 49, 40));
         readonly bool ring;
+        readonly Pen ringTrack, ringProgress;
         double fraction = -1;
+        internal double Fraction { get { return fraction; } }
 
-        public TimerGauge(bool ring)
+        public TimerGauge(bool ring, Brush ringFill = null, Brush ringRail = null, PenLineCap ringCap = PenLineCap.Round)
         {
             this.ring = ring;
             Height = ring ? 21 : 14;
-            if (ring) Width = 21;
+            if (ring)
+            {
+                Width = 21;
+                ringTrack = new Pen(ringRail ?? Track, 2.5);
+                ringProgress = new Pen(ringFill ?? Accent, 2.5) { StartLineCap = ringCap, EndLineCap = ringCap };
+                ringTrack.Freeze();
+                ringProgress.Freeze();
+            }
             IsHitTestVisible = false;
         }
 
@@ -51,10 +60,8 @@ namespace DockIsland
 
             var center = new Point(ActualWidth / 2, ActualHeight / 2);
             double radius = Math.Max(0, Math.Min(center.X, center.Y) - 1.75);
-            var basePen = new Pen(Track, 2.5);
-            var timePen = new Pen(Accent, 2.5) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
-            drawing.DrawEllipse(null, basePen, center, radius, radius);
-            if (fraction >= 0.999) drawing.DrawEllipse(null, timePen, center, radius, radius);
+            drawing.DrawEllipse(null, ringTrack, center, radius, radius);
+            if (fraction >= 0.999) drawing.DrawEllipse(null, ringProgress, center, radius, radius);
             else if (fraction > 0)
             {
                 double angle = fraction * Math.PI * 2;
@@ -65,7 +72,7 @@ namespace DockIsland
                     geometry.ArcTo(new Point(center.X + Math.Sin(angle) * radius, center.Y - Math.Cos(angle) * radius),
                         new Size(radius, radius), 0, fraction > 0.5, SweepDirection.Clockwise, true, true);
                 }
-                drawing.DrawGeometry(null, timePen, arc);
+                drawing.DrawGeometry(null, ringProgress, arc);
             }
         }
     }
@@ -73,16 +80,17 @@ namespace DockIsland
     sealed partial class IslandWindow
     {
         const double TimerPeekWidth = 306, TimerDetailWidth = 344, TimerSoloWidth = 110, TimerBadgeWidth = 33, ActivityGap = 7;
-        const double BluetoothWidth = 265;
-        const string EarbudsIcon = "M 1,6 C 1,3 3,1.5 5.5,1.5 C 8,1.5 9,3.6 8.2,5.5 L 6.3,7.3 V 13.8 Q 6.3,15 5,15 H 4.3 Q 3.2,15 3.2,13.8 V 8 C 1.8,8 1,7.4 1,6 Z "
-            + "M 17,6 C 17,3 15,1.5 12.5,1.5 C 10,1.5 9,3.6 9.8,5.5 L 11.7,7.3 V 13.8 Q 11.7,15 13,15 H 13.7 Q 14.8,15 14.8,13.8 V 8 C 16.2,8 17,7.4 17,6 Z";
-        const string BluetoothIcon = "M 4,4 L 13,13 L 9,16 V 2 L 13,5 L 4,13";
+        const double BluetoothWidth = 300, BluetoothHeight = LevelBubbleWidth;
+        const string BluetoothGlyph = "M 4,4 L 12,12 L 8,16 V 0 L 12,4 L 4,12";
         const string OutputIcon = "M 3,12 Q 0,9 3,5 Q 5,2 9,2 Q 13,2 15,5 Q 18,9 15,12 M 6,10 Q 3.8,8.4 6,6.7 Q 9,4.5 12,6.7 Q 14.2,8.4 12,10 M 9,10 L 13,15 H 5 Z";
         static readonly Brush TimerButtonFill = Paint("#432318"), NeutralButtonFill = Paint("#202024");
-        static readonly Brush BluetoothInk = Paint("#88C7FF");
+        static readonly Brush BluetoothCharge = Paint("#90FA9C"), BluetoothChargeTrack = Paint("#3B3B40");
+        static readonly Brush BluetoothConnectedInk = Paint("#365593"), BluetoothDisconnectedInk = Paint("#718591"),
+            BluetoothCrossInk = Paint("#F54856");
         readonly BluetoothConnections bluetoothConnections = new BluetoothConnections();
         BluetoothDevices bluetoothDevices;
-        readonly Queue<BluetoothAccessory> bluetoothQueue = new Queue<BluetoothAccessory>();
+        readonly Queue<BluetoothConnectionChange> bluetoothQueue = new Queue<BluetoothConnectionChange>();
+        BluetoothConnectionChange interruptedBluetooth;
         readonly TimerGauge compactTimerGauge = new TimerGauge(true), expandedTimerGauge = new TimerGauge(false);
         readonly TimerGauge timerTabGauge = new TimerGauge(false);
         Border timerBadge, musicPill, bluetoothBanner;
@@ -90,15 +98,17 @@ namespace DockIsland
         StackPanel compactActivities, timerDetails;
         FrameworkElement timerPeek, timerTabDetails, timerPicker;
         TextBlock compactTimerText, timerPeekValue, timerDetailValue, timerDetailTitle, timerTabValue, timerStatus;
-        TextBlock bluetoothName, bluetoothBattery, timerPeekPauseGlyph, timerDetailPauseGlyph;
-        System.Windows.Shapes.Path bluetoothIcon;
+        TextBlock bluetoothName, bluetoothStatus, timerPeekPauseGlyph, timerDetailPauseGlyph;
+        System.Windows.Shapes.Path bluetoothIcon, bluetoothCross;
+        TimerGauge bluetoothBattery;
+        Grid bluetoothBatteryDisplay;
         TimerWheel timerHours, timerMinutes, timerSeconds;
         IInputElement bluetoothFocus;
         bool showingTimer, timerDetailsOpen, bluetoothBusy, bluetoothShown, mediaTogglePlaying;
         double requestedWidth = IdleWidth;
         DateTime nextBluetooth, bluetoothUntil;
         int bluetoothGeneration;
-        BluetoothAccessory currentAccessory;
+        BluetoothConnectionChange currentBluetoothChange;
 
         void BuildActivityRoot()
         {
@@ -109,31 +119,52 @@ namespace DockIsland
             islandViewport.Children.Add(overlayRoot);
             islandViewport.Children.Add(outgoingIsland);
             Content = islandViewport;
-            bluetoothIcon = ActivityIcon(BluetoothIcon, BluetoothInk, false, 29);
-            bluetoothName = Label("", 13, White);
-            bluetoothName.FontWeight = FontWeights.SemiBold;
-            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(11, 0, 6, 0) };
-            text.Children.Add(bluetoothName);
-            text.Children.Add(Label("Connected", 10, Muted));
-            bluetoothBattery = Label("", 14, Mint);
-            bluetoothBattery.FontWeight = FontWeights.SemiBold;
-            var layout = new DockPanel();
-            DockPanel.SetDock(bluetoothIcon, Dock.Left);
-            DockPanel.SetDock(bluetoothBattery, Dock.Right);
-            layout.Children.Add(bluetoothIcon);
-            layout.Children.Add(bluetoothBattery);
-            layout.Children.Add(text);
-            bluetoothBanner = new Border { Background = Surface, CornerRadius = new CornerRadius(21),
-                Padding = new Thickness(13, 7, 13, 7), Child = layout, Visibility = Visibility.Collapsed };
-            bluetoothBanner.MouseRightButtonUp += delegate { FinishBluetoothBanner(); ToggleTools(); };
-            overlayRoot.Children.Add(bluetoothBanner);
-            BuildCompletionBanner();
             BuildLevelBanner();
+            BuildCompletionBanner();
+            BuildCallBanner();
+            bluetoothIcon = ActivityIcon(BluetoothGlyph, BluetoothConnectedInk, false, 24);
+            bluetoothIcon.StrokeThickness = 2.4;
+            bluetoothCross = ActivityIcon("M 2,2 L 10,10 M 10,2 L 2,10", BluetoothCrossInk, false, 11);
+            bluetoothCross.StrokeThickness = 2.5;
+            var bluetoothSymbol = Row(bluetoothIcon, bluetoothCross);
+            bluetoothSymbol.HorizontalAlignment = HorizontalAlignment.Left;
+            bluetoothSymbol.VerticalAlignment = VerticalAlignment.Center;
+            bluetoothName = Label("", 14, Brushes.White);
+            bluetoothName.FontWeight = FontWeights.SemiBold;
+            bluetoothName.TextAlignment = TextAlignment.Center;
+            bluetoothName.TextTrimming = TextTrimming.CharacterEllipsis;
+            bluetoothStatus = Label("Disconnected", 10, Muted);
+            bluetoothStatus.TextAlignment = TextAlignment.Center;
+            var bluetoothText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            bluetoothText.Children.Add(bluetoothName);
+            bluetoothText.Children.Add(bluetoothStatus);
+            bluetoothBattery = new TimerGauge(true, BluetoothCharge, BluetoothChargeTrack, PenLineCap.Flat) { Width = 27, Height = 27 };
+            bluetoothBatteryDisplay = new Grid { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            bluetoothBatteryDisplay.Children.Add(bluetoothBattery);
+            var layout = new Grid();
+            layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43) });
+            layout.ColumnDefinitions.Add(new ColumnDefinition());
+            layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43) });
+            Grid.SetColumn(bluetoothText, 1);
+            Grid.SetColumn(bluetoothBatteryDisplay, 2);
+            layout.Children.Add(bluetoothSymbol);
+            layout.Children.Add(bluetoothText);
+            layout.Children.Add(bluetoothBatteryDisplay);
+            bluetoothBanner = new Border { Background = Surface, Height = BluetoothHeight, CornerRadius = new CornerRadius(BluetoothHeight / 2),
+                Padding = new Thickness(14, 0, 14, 0), Child = layout, Visibility = Visibility.Collapsed };
+            Grid.SetColumn(bluetoothBanner, 1);
+            alertLayout.Children.Add(bluetoothBanner);
         }
 
         void BuildActivityViews(StackPanel body)
         {
             compactActivities = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            compactSilentBubble = LevelBubble(SilentBell(SilentRed, Surface));
+            compactSilentBubble.Width = compactSilentBubble.Height = SilentBadgeSize;
+            compactSilentBubble.CornerRadius = new CornerRadius(SilentBadgeSize / 2);
+            compactSilentBubble.Margin = new Thickness(0, 0, ActivityGap, 0);
+            AutomationName(compactSilentBubble, "Silent");
+            compactActivities.Children.Add(compactSilentBubble);
             musicPill = new Border { Child = header, Background = Surface, CornerRadius = new CornerRadius(16), Width = IdleWidth };
             musicPill.MouseEnter += delegate { PreviewPlayer(); };
             compactActivities.Children.Add(musicPill);
@@ -401,12 +432,13 @@ namespace DockIsland
                 }
                 var devices = await bluetoothDevices.ReadAsync();
                 if (!dockRunning || generation != bluetoothGeneration) return;
-                foreach (var device in bluetoothConnections.Update(devices))
-                    if (!fullScreen && !hidden && IsVisible) bluetoothQueue.Enqueue(device);
-                if (currentAccessory != null)
+                foreach (var change in bluetoothConnections.Update(devices))
+                    if (!hidden) bluetoothQueue.Enqueue(change);
+                if (currentBluetoothChange != null && currentBluetoothChange.Connected)
                 {
-                    var update = devices.FirstOrDefault(device => device.Id == currentAccessory.Id && device.Battery.HasValue);
-                    if (update != null) bluetoothBattery.Text = update.Battery.Value + "%";
+                    var update = devices.FirstOrDefault(device => String.Equals(device.Id, currentBluetoothChange.Device.Id,
+                        StringComparison.OrdinalIgnoreCase) && device.Battery.HasValue);
+                    if (update != null) UpdateBluetoothCharge(update.Battery);
                 }
             }
             catch (Exception) { if (generation == bluetoothGeneration) nextBluetooth = now.AddSeconds(10); }
@@ -416,26 +448,47 @@ namespace DockIsland
         void RenderBluetooth(DateTime now)
         {
             if (bluetoothShown && now >= bluetoothUntil) FinishBluetoothBanner();
-            if (!bluetoothShown && !levelBannerShown && currentCompletion == null && bluetoothQueue.Count > 0 && IsVisible && !fullScreen && !hidden)
-                ShowBluetoothBanner(bluetoothQueue.Dequeue(), now);
+            if (chargingShown || bluetoothShown || ShowingCallEnded || (incomingCall != null && !incomingCall.Connected)
+                || (!testing && (!dockRunning || hidden))) return;
+            if (interruptedBluetooth == null && bluetoothQueue.Count == 0) return;
+            var notice = interruptedBluetooth ?? bluetoothQueue.Dequeue();
+            interruptedBluetooth = null;
+            SuspendLevelNotice();
+            ShowBluetoothBanner(notice, now);
         }
 
-        void ShowBluetoothBanner(BluetoothAccessory device, DateTime now)
+        void ShowBluetoothBanner(BluetoothConnectionChange change, DateTime now)
         {
             PrepareIslandTransition();
-            currentAccessory = device;
+            currentBluetoothChange = change;
             bluetoothShown = true;
             bluetoothUntil = now.AddSeconds(3);
             bluetoothFocus = IsKeyboardFocusWithin ? Keyboard.FocusedElement : null;
-            bluetoothName.Text = device.Name;
-            bluetoothBattery.Text = device.Battery.HasValue ? device.Battery.Value + "%" : "—";
-            bluetoothBattery.ToolTip = device.Battery.HasValue ? "Reported battery charge" : "Battery level is unavailable";
-            bluetoothIcon.Data = Geometry.Parse(device.Earbuds ? EarbudsIcon : BluetoothIcon);
-            bluetoothIcon.Fill = device.Earbuds ? White : null;
-            bluetoothIcon.Stroke = device.Earbuds ? null : BluetoothInk;
+            bluetoothName.Text = change.Device.Name;
+            bluetoothIcon.Stroke = change.Connected ? BluetoothConnectedInk : BluetoothDisconnectedInk;
+            bluetoothCross.Visibility = bluetoothStatus.Visibility = change.Connected ? Visibility.Collapsed : Visibility.Visible;
+            bluetoothBatteryDisplay.Visibility = change.Connected ? Visibility.Visible : Visibility.Collapsed;
+            if (change.Connected) UpdateBluetoothCharge(change.Device.Battery);
+            else AutomationName(bluetoothBanner, bluetoothName.Text + " disconnected");
             shell.Visibility = Visibility.Collapsed;
             bluetoothBanner.Visibility = Visibility.Visible;
+            alertLayout.Visibility = Visibility.Visible;
+            RenderAlertActivities();
             ResizeIsland(requestedWidth);
+        }
+
+        void UpdateBluetoothCharge(int? percent)
+        {
+            bluetoothBattery.SetFraction(percent.GetValueOrDefault() / 100.0);
+            bluetoothBatteryDisplay.ToolTip = percent.HasValue ? percent.Value + "% battery" : "Battery level unavailable";
+            AutomationName(bluetoothBanner, bluetoothName.Text + " connected, " + bluetoothBatteryDisplay.ToolTip);
+        }
+
+        void SuspendBluetoothNotice()
+        {
+            if (!bluetoothShown) return;
+            interruptedBluetooth = currentBluetoothChange;
+            FinishBluetoothBanner();
         }
 
         void FinishBluetoothBanner()
@@ -443,9 +496,10 @@ namespace DockIsland
             if (!bluetoothShown) return;
             PrepareIslandTransition();
             bluetoothShown = false;
-            currentAccessory = null;
+            currentBluetoothChange = null;
             bluetoothBanner.Visibility = Visibility.Collapsed;
-            shell.Visibility = currentCompletion == null ? Visibility.Visible : Visibility.Collapsed;
+            if (!ShowingAlertBubbles) alertLayout.Visibility = Visibility.Collapsed;
+            RenderAlertActivities();
             ResizeIsland(requestedWidth);
             if (bluetoothFocus != null && IsActive) Keyboard.Focus(bluetoothFocus);
             bluetoothFocus = null;
@@ -456,6 +510,7 @@ namespace DockIsland
             bluetoothGeneration++;
             bluetoothConnections.Reset();
             bluetoothQueue.Clear();
+            interruptedBluetooth = null;
             FinishBluetoothBanner();
             nextBluetooth = DateTime.MinValue;
             if (bluetoothDevices != null) bluetoothDevices.Dispose();

@@ -134,7 +134,6 @@ namespace DockIsland
         readonly StackPanel clipboardItems = new StackPanel { Orientation = Orientation.Horizontal };
         readonly StackPanel alarmPane = new StackPanel(), alarmItems = new StackPanel();
         readonly StackPanel timerPane = new StackPanel();
-        readonly Grid musicTabHost = new Grid();
         readonly Dictionary<string, RadioButton> toolButtons = new Dictionary<string, RadioButton>();
         TextBlock clipboardStatus, alarmStatus;
         string lastTool = "Timer";
@@ -208,7 +207,7 @@ namespace DockIsland
             tools.Children.Add(timerPane);
             BuildAlarmPane();
             tools.Children.Add(alarmPane);
-            tools.Children.Add(musicTabHost);
+            tools.Children.Add(BuildMusicPane());
             details.Children.Add(tools);
             RefreshClipboard();
             RefreshAlarms();
@@ -312,18 +311,13 @@ namespace DockIsland
             bool active = IsToolsPage(page);
             if (active) lastTool = page;
             tools.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-            tabs.Visibility = status.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+            tabs.Visibility = status.Visibility = active || page == "Search" ? Visibility.Collapsed : Visibility.Visible;
             clipboardPane.Visibility = page == "Clipboard" ? Visibility.Visible : Visibility.Collapsed;
             notesPane.Visibility = page == "Notes" ? Visibility.Visible : Visibility.Collapsed;
             timerPane.Visibility = page == "Timer" ? Visibility.Visible : Visibility.Collapsed;
             alarmPane.Visibility = page == "Alarms" ? Visibility.Visible : Visibility.Collapsed;
-            bool musicOpen = expanded && page == "Music";
-            musicTabHost.Visibility = musicOpen ? Visibility.Visible : Visibility.Collapsed;
-            if (musicOpen)
-            {
-                PlaceMusicPlayer(musicTabHost);
-                player.Visibility = Visibility.Visible;
-            }
+            musicPane.Visibility = expanded && page == "Music" ? Visibility.Visible : Visibility.Collapsed;
+            if (musicPane.Visibility == Visibility.Visible) RenderMusicBookmark();
             foreach (var tab in toolButtons)
             {
                 bool selected = tab.Key == page;

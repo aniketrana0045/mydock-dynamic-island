@@ -65,7 +65,7 @@ A macOS and iOS-inspired Windows desktop customization project that integrates M
 
 ### Charging Animation ⚡
 <img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/e8b447df-c940-4890-a2ab-6a0f78ae227e" />
-<img width="2560" height="1600" alt="image" src="https://github.com/user-attachments/assets/cfeb8f19-75ac-47d5-9284-44686c3f4e61" />
+
 
 ### System Integration
 <img width="2558" height="1599" alt="image" src="https://github.com/user-attachments/assets/fba9a893-fd73-407b-a452-fcf1eced011d" />

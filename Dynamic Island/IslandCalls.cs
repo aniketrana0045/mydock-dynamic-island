@@ -1257,7 +1257,7 @@ namespace DockIsland
                     }
                     return found;
                 });
-                if (!dockRunning || respondingToCall || microphoneChange != callMicrophoneChange) return;
+                if (respondingToCall || microphoneChange != callMicrophoneChange) return;
                 if (handledCall != null)
                 {
                     if (handledCall.IsSameCall(call) && handledCall.Connected == call.Connected

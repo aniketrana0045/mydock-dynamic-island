@@ -12,7 +12,7 @@ namespace DockIsland
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "MyDockDynamicIsland";
         const string Arguments = "--follow-dock";
-        const int InteractiveToken = 3, CreateOrUpdate = 6;
+        const int InteractiveToken = 3, CreateOrUpdate = 6, AboveNormalTaskPriority = 2;
         const int TaskNotFound = unchecked((int)0x80070002);
         static string LegacyCommand { get { return "\"" + Forms.Application.ExecutablePath + "\" " + Arguments; } }
 
@@ -100,12 +100,12 @@ namespace DockIsland
             dynamic service = Connect();
             string sid = UserSid();
             dynamic definition = service.NewTask(0);
-            definition.RegistrationInfo.Description = "Start MyDock Dynamic Island at sign-in and follow this MyDockFinder installation.";
+            definition.RegistrationInfo.Description = "Start Dynamic Island at Windows sign-in.";
             definition.Principal.UserId = sid;
             definition.Principal.LogonType = InteractiveToken;
             definition.Principal.RunLevel = 0;
             definition.Settings.Enabled = true;
-            definition.Settings.Priority = 5;
+            definition.Settings.Priority = AboveNormalTaskPriority;
             definition.Settings.ExecutionTimeLimit = "PT0S";
             definition.Settings.DisallowStartIfOnBatteries = false;
             definition.Settings.StopIfGoingOnBatteries = false;
@@ -118,7 +118,7 @@ namespace DockIsland
             action.WorkingDirectory = Path.GetDirectoryName(Forms.Application.ExecutablePath);
             dynamic task = service.GetFolder(@"\").RegisterTaskDefinition(TaskName(sid), definition,
                 CreateOrUpdate, sid, null, InteractiveToken, null);
-            if (!IsIslandTask(task) || !(bool)task.Enabled)
+            if (!IsIslandTask(task) || !(bool)task.Enabled || task.Definition.Settings.Priority != AboveNormalTaskPriority)
                 throw new InvalidOperationException("Windows did not enable the Island sign-in task.");
             RemoveLegacyEntry();
         }

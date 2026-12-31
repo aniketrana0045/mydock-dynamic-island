@@ -231,7 +231,6 @@ namespace DockIsland
         readonly ListBox results;
         readonly EventWaitHandle signal;
         readonly bool testing;
-        readonly DockSession dock;
         Forms.NotifyIcon tray;
         MediaSessions media;
         MediaState track;
@@ -246,7 +245,7 @@ namespace DockIsland
         bool showInFullscreen;
         static readonly TimeSpan MediaSessionGrace = TimeSpan.FromSeconds(2);
         DateTime mediaSessionMissingSince;
-        bool expanded, hidden, dockRunning, fullScreen, hotkeyRegistered, loadingSearch, mediaBusy, syncingControls, playPausePending;
+        bool expanded, hidden, fullScreen, hotkeyRegistered, loadingSearch, mediaBusy, syncingControls, playPausePending;
         bool showingPlayer, pinned, suppressHover, compactActive;
         bool temporaryHideHotkeyRegistered, temporarilyHidden;
         bool playerDoubleClick, resizeQueued, openingMediaSource;
@@ -257,7 +256,7 @@ namespace DockIsland
         string minimizedMediaIdentity;
         int resizeGeneration;
         string page = "Live", mediaError = "";
-        DateTime nextDockCheck, fastDockCheckUntil, nextMedia, nextSensors;
+        DateTime nextMedia, nextSensors;
         double compactWidth = IdleWidth, targetWidth = IdleWidth;
         int powerState = -1, volumeState = -1;
         bool lowBatteryNotified;
@@ -270,7 +269,6 @@ namespace DockIsland
             this.settings = settings;
             this.signal = signal;
             this.testing = testing;
-            if (!testing) dock = new DockSession(Path.GetFullPath(Path.Combine(Forms.Application.StartupPath, "..")));
             Title = "MyDock Dynamic Island";
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -725,7 +723,7 @@ namespace DockIsland
             toggles.Children.Add(SettingToggle("Ctrl+Alt+Space", settings.Hotkey, b => { settings.Hotkey = b; SetHotkey(); }));
             if (!testing)
             {
-                var startup = SettingToggle("Follow Dock at sign-in", false, IslandStartup.SetStartup);
+                var startup = SettingToggle("Start with Windows", false, IslandStartup.SetStartup);
                 startup.IsEnabled = false;
                 preferences.IsVisibleChanged += async (sender, e) => {
                     if (!preferences.IsVisible || startup.IsEnabled) return;
@@ -915,14 +913,9 @@ namespace DockIsland
         {
             if (handle == IntPtr.Zero || testing) return;
             if (hotkeyRegistered) WindowsDesktop.UnregisterHotKey(handle, 1);
-            hotkeyRegistered = dockRunning && settings.Hotkey && WindowsDesktop.RegisterHotKey(handle, 1, 0x4003, 0x20);
-            if (dockRunning && settings.Hotkey && !hotkeyRegistered) status.Text = "Ctrl+Alt+Space is already in use.";
-            if (!dockRunning && temporaryHideHotkeyRegistered)
-            {
-                WindowsDesktop.UnregisterHotKey(handle, 2);
-                temporaryHideHotkeyRegistered = false;
-            }
-            if (dockRunning && !temporaryHideHotkeyRegistered)
+            hotkeyRegistered = settings.Hotkey && WindowsDesktop.RegisterHotKey(handle, 1, 0x4003, 0x20);
+            if (settings.Hotkey && !hotkeyRegistered) status.Text = "Ctrl+Alt+Space is already in use.";
+            if (!temporaryHideHotkeyRegistered)
             {
                 const uint controlShiftNoRepeat = 0x4006;
                 temporaryHideHotkeyRegistered = WindowsDesktop.RegisterHotKey(handle, 2, controlShiftNoRepeat, (uint)Forms.Keys.Z);
@@ -977,7 +970,7 @@ namespace DockIsland
 
         void Summon(string targetPage)
         {
-            if (!dockRunning || temporarilyHidden) return;
+            if (temporarilyHidden) return;
             hidden = false;
             UpdateVisibility();
             if (fullScreen && targetPage != "Search") return;
@@ -1263,7 +1256,7 @@ namespace DockIsland
         {
             if (testing || handle == IntPtr.Zero) return;
             bool wasFullScreen = fullScreen;
-            bool displayingFullscreen = dockRunning && activeDisplay != null
+            bool displayingFullscreen = activeDisplay != null
                 && WindowsDesktop.IsFullScreenOn(handle, foregroundBeforeIsland, activeDisplay, incomingCall);
             fullScreen = ApplyFullscreenOverride(displayingFullscreen, toggleFullscreenOverride, ref showInFullscreen);
             if (chargingShown && fullScreen && !chargingIsolated) IsolateChargingNotice();
@@ -1277,8 +1270,8 @@ namespace DockIsland
                 }
                 RenderAlertActivities();
             }
-            if (temporarilyHidden && dockRunning && !hidden) return;
-            if (!dockRunning || hidden || (fullScreen && !ShowingPriorityAlert && !SearchOpen))
+            if (temporarilyHidden && !hidden) return;
+            if (hidden || (fullScreen && !ShowingPriorityAlert && !SearchOpen))
             {
                 if (!IsVisible) return;
                 leaveDelay.Stop();
@@ -1296,7 +1289,7 @@ namespace DockIsland
 
         bool CanTemporarilyHideIsland()
         {
-            return !temporarilyHidden && dockRunning && !hidden && IsVisible && islandViewport.IsHitTestVisible;
+            return !temporarilyHidden && !hidden && IsVisible && islandViewport.IsHitTestVisible;
         }
 
         void TemporarilyHideIsland()
@@ -1345,7 +1338,6 @@ namespace DockIsland
         async void Tick(object sender, EventArgs e)
         {
             var now = DateTime.UtcNow;
-            if (now >= nextDockCheck) CheckDock(now);
             if (signal.WaitOne(0)) Summon("Live");
             UpdateVisibility();
             AdvancePowerNotice(now);
@@ -1356,7 +1348,6 @@ namespace DockIsland
             {
                 EnqueueCompletion(CurrentTimerName, countdown.Duration);
             }
-            if (!dockRunning) return;
             ExpireLevelBanner(now);
             if (now >= nextSensors)
             {
@@ -1378,49 +1369,6 @@ namespace DockIsland
             if (settings.Media && now >= nextMedia && !mediaBusy) await RefreshMedia();
         }
 
-        void CheckDock(DateTime now)
-        {
-            bool running = dock.IsRunning();
-            int checkDelay = !running && now < fastDockCheckUntil ? 250 : 1000;
-            nextDockCheck = now.AddMilliseconds(checkDelay);
-            var interval = TimeSpan.FromMilliseconds(running ? 220 : checkDelay);
-            if (clock.Interval != interval) clock.Interval = interval;
-            if (dockRunning == running) return;
-
-            dockRunning = running;
-            tray.Visible = running;
-            SetHotkey();
-            SetClipboardListening();
-            if (running)
-            {
-                nextMedia = nextSensors = DateTime.MinValue;
-            }
-            else
-            {
-                StopAudioMeter();
-                FinishChargingNotice();
-                FinishLevelBanner();
-                pendingPowerNotices.Clear();
-                pendingLevels.Clear();
-                pendingLowBattery = null;
-                handledCall = null;
-                callEndedPending = false;
-                callEndedUntil = DateTime.MinValue;
-                UpdateIncomingCall(null, announceEnd: false);
-                ResetBluetooth();
-                track = null;
-                media = null;
-                requestedPlayback = null;
-                brightnessLevels.Clear();
-                nextBrightnessCheck = DateTime.MinValue;
-                volumeState = -1;
-                volumeLevelDeferred = false;
-                silentVolume = silentAlertPending = false;
-                lowBatteryAfterDisconnect = null;
-                UpdateLyrics();
-            }
-        }
-
         async Task RefreshMedia()
         {
             mediaBusy = true;
@@ -1429,7 +1377,7 @@ namespace DockIsland
             {
                 if (media == null) media = new MediaSessions();
                 var state = await media.ReadAsync();
-                track = settings.Media && dockRunning ? state : null;
+                track = settings.Media ? state : null;
                 ReconcileRequestedPlayback(track, Stopwatch.GetTimestamp());
                 if (MusicPlayerOpen) await RefreshNativeSpotifyAsync();
                 mediaError = "";
@@ -1503,7 +1451,7 @@ namespace DockIsland
                 playPausePending = false;
                 nextMedia = DateTime.MinValue;
             }
-            if (dockRunning && settings.Media && !mediaBusy) await RefreshMedia();
+            if (settings.Media && !mediaBusy) await RefreshMedia();
         }
 
         void ReconcileRequestedPlayback(MediaState state, long now)
@@ -3531,9 +3479,7 @@ namespace DockIsland
 
         internal void Start()
         {
-            var now = DateTime.UtcNow;
-            fastDockCheckUntil = now.AddSeconds(30);
-            CheckDock(now);
+            tray.Visible = true;
             new WindowInteropHelper(this).EnsureHandle();
             UpdateVisibility();
         }
@@ -3546,6 +3492,11 @@ namespace DockIsland
         {
             if (args.Length == 2 && args[0] == "--self-test") return SelfTest(args[1]);
             if (args.Length == 2 && args[0] == "--desktop-test") return DesktopTest(args[1]).GetAwaiter().GetResult();
+            if (args.Length == 1 && args[0] == "--enable-startup")
+            {
+                try { IslandStartup.SetStartup(true); return 0; }
+                catch (Exception) { return 1; }
+            }
             if (args.Length == 1 && args[0] == "--migrate-startup")
             {
                 try { IslandStartup.MigrateLegacy(); return 0; }
@@ -3640,14 +3591,6 @@ namespace DockIsland
                     throw new InvalidOperationException("Media source tab matching failed.");
                 report.Add("Media source tab matching passed for track titles and audio indicators.");
                 IslandWindow.TestMusicBookmark(path, report);
-                var dockFolder = Path.GetFullPath(Path.Combine(Forms.Application.StartupPath, ".."));
-                if (!DockSession.IsInstalledDock(dockFolder, Path.Combine(dockFolder, "Dock_64.exe"))
-                    || !DockSession.IsInstalledDock(dockFolder, Path.Combine(dockFolder, "Dock_64.original.exe"))
-                    || !DockSession.IsInstalledDock(dockFolder, Path.Combine(dockFolder, "dock.exe"))
-                    || DockSession.IsInstalledDock(dockFolder, Path.Combine(dockFolder, "other", "Dock_64.exe"))
-                    || DockSession.IsInstalledDock(dockFolder, Path.Combine(dockFolder, "Mydock.exe")))
-                    throw new InvalidOperationException("Dock installation matching failed.");
-                report.Add("Dock process matching passed for this installation and excludes other copies and helpers.");
                 RunToolsSelfTest(path, report);
                 var artworkCache = new MediaArtworkCache();
                 var originalCover = IslandWindow.SampleDarkArtwork();
@@ -3930,8 +3873,6 @@ namespace DockIsland
         static async Task<int> DesktopTest(string path)
         {
             var report = new List<string>();
-            var dockFolder = Path.GetFullPath(Path.Combine(Forms.Application.StartupPath, ".."));
-            report.Add("MyDockFinder running from this installation: " + new DockSession(dockFolder).IsRunning());
             try
             {
                 var power = Forms.SystemInformation.PowerStatus;

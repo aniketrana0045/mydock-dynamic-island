@@ -328,19 +328,10 @@ namespace DockIsland
 
         void SetClipboardListening()
         {
-            if (testing || handle == IntPtr.Zero) return;
-            if (dockRunning && !clipboardListening)
-            {
-                clipboardListening = WindowsDesktop.AddClipboardFormatListener(handle);
-                clipboardAttempts = clipboardListening ? 3 : 0;
-                if (!clipboardListening) clipboardStatus.Text = "Windows clipboard monitoring is unavailable.";
-            }
-            else if (!dockRunning && clipboardListening)
-            {
-                WindowsDesktop.RemoveClipboardFormatListener(handle);
-                clipboardListening = false;
-                clipboardAttempts = 0;
-            }
+            if (testing || handle == IntPtr.Zero || clipboardListening) return;
+            clipboardListening = WindowsDesktop.AddClipboardFormatListener(handle);
+            clipboardAttempts = clipboardListening ? 3 : 0;
+            if (!clipboardListening) clipboardStatus.Text = "Windows clipboard monitoring is unavailable.";
         }
 
         void TickTools(DateTime now)
@@ -390,6 +381,7 @@ namespace DockIsland
                 RefreshClipboard();
             }
             catch (ExternalException) { }
+            catch (UnauthorizedAccessException) { }
             catch (IOException) { clipboardAttempts = 0; }
             catch (FormatException) { clipboardAttempts = 0; }
             catch (NotSupportedException) { clipboardAttempts = 0; }

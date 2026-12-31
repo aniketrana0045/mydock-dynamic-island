@@ -1,4 +1,4 @@
-param([string]$OutputPath = (Join-Path $PSScriptRoot 'Dynamic Island.exe'), [string]$LauncherOutputPath)
+param([string]$OutputPath = (Join-Path $PSScriptRoot 'Dynamic Island.exe'))
 
 $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
@@ -18,10 +18,3 @@ $files = @('Island.cs', 'IslandTools.cs', 'IslandNotes.cs', 'IslandActivities.cs
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $compiler /nologo /target:winexe /optimize+ "/out:$OutputPath" "/win32manifest:$manifest" "/win32icon:$icon" "/resource:$alert,DockIsland.Alert.wav" @references @files
 if ($LASTEXITCODE -ne 0) { throw "Island compilation failed with exit code $LASTEXITCODE." }
-
-if ($LauncherOutputPath) {
-    $forms = Join-Path $framework 'System.Windows.Forms.dll'
-    $launcher = Join-Path $PSScriptRoot 'PortableDockLauncher.cs'
-    & $compiler /nologo /target:winexe /optimize+ "/out:$LauncherOutputPath" "/reference:$forms" "/win32icon:$icon" $launcher
-    if ($LASTEXITCODE -ne 0) { throw "Dock launcher compilation failed with exit code $LASTEXITCODE." }
-}

@@ -421,67 +421,6 @@ namespace DockIsland
         public override string ToString() { return Name; }
     }
 
-    sealed class DockSession
-    {
-        readonly string folder;
-        readonly int sessionId;
-        static readonly string[] ProcessNames = { "Dock_64.original", "Dock_64", "dock" };
-
-        public DockSession(string folder)
-        {
-            this.folder = folder;
-            using (var current = Process.GetCurrentProcess()) sessionId = current.SessionId;
-        }
-
-        public bool IsRunning()
-        {
-            foreach (var name in ProcessNames)
-            {
-                var processes = Process.GetProcessesByName(name);
-                try
-                {
-                    foreach (var process in processes)
-                    {
-                        try
-                        {
-                            if (process.SessionId == sessionId && IsInstalledDock(folder, ImagePath(process.Id)))
-                                return true;
-                        }
-                        catch (InvalidOperationException) { /* The Dock can exit between enumeration and inspection. */ }
-                        catch (System.ComponentModel.Win32Exception) { /* Processes in other sessions may be inaccessible. */ }
-                    }
-                }
-                finally { foreach (var process in processes) process.Dispose(); }
-            }
-            return false;
-        }
-
-        internal static bool IsInstalledDock(string folder, string image)
-        {
-            if (String.IsNullOrEmpty(image) || !String.Equals(folder, Path.GetDirectoryName(image), StringComparison.OrdinalIgnoreCase))
-                return false;
-            return ProcessNames.Contains(Path.GetFileNameWithoutExtension(image), StringComparer.OrdinalIgnoreCase)
-                && String.Equals(Path.GetExtension(image), ".exe", StringComparison.OrdinalIgnoreCase);
-        }
-
-        static string ImagePath(int id)
-        {
-            using (var handle = OpenProcess(0x1000, false, id))
-            {
-                if (handle.IsInvalid) return null;
-                var path = new System.Text.StringBuilder(32768);
-                int count = path.Capacity;
-                return QueryFullProcessImageName(handle, 0, path, ref count) ? path.ToString() : null;
-            }
-        }
-
-        [DllImport("kernel32.dll")]
-        static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-        static extern bool QueryFullProcessImageName(Microsoft.Win32.SafeHandles.SafeProcessHandle process,
-            int flags, System.Text.StringBuilder path, ref int size);
-    }
-
     static partial class WindowsDesktop
     {
         public static void SetOverlayWindowStyle(IntPtr window)

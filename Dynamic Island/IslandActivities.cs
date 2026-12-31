@@ -431,7 +431,7 @@ namespace DockIsland
                     return;
                 }
                 var devices = await bluetoothDevices.ReadAsync();
-                if (!dockRunning || generation != bluetoothGeneration) return;
+                if (generation != bluetoothGeneration) return;
                 foreach (var change in bluetoothConnections.Update(devices))
                     if (!hidden) bluetoothQueue.Enqueue(change);
                 if (currentBluetoothChange != null && currentBluetoothChange.Connected)
@@ -449,7 +449,7 @@ namespace DockIsland
         {
             if (bluetoothShown && now >= bluetoothUntil) FinishBluetoothBanner();
             if (chargingShown || bluetoothShown || ShowingCallEnded || (incomingCall != null && !incomingCall.Connected)
-                || (!testing && (!dockRunning || hidden))) return;
+                || (!testing && hidden)) return;
             if (interruptedBluetooth == null && bluetoothQueue.Count == 0) return;
             var notice = interruptedBluetooth ?? bluetoothQueue.Dequeue();
             interruptedBluetooth = null;

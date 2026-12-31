@@ -255,7 +255,7 @@ namespace DockIsland
 
         void ShowLevelBanner(LevelKind kind, int percent, DateTime now)
         {
-            if (!testing && (!dockRunning || hidden)) return;
+            if (!testing && hidden) return;
             if (chargingShown || incomingCall != null || ShowingCallEnded || bluetoothShown || bluetoothQueue.Count > 0 || interruptedBluetooth != null
                 || (levelBannerShown && (levelKind == LevelKind.Brightness) != (kind == LevelKind.Brightness)))
             {
@@ -314,7 +314,7 @@ namespace DockIsland
         void ShowPendingLevel(DateTime now)
         {
             if (ShowingPriorityAlert || incomingCall != null || bluetoothQueue.Count > 0 || interruptedBluetooth != null
-                || pendingLevels.Count == 0 || (!testing && (!dockRunning || hidden))) return;
+                || pendingLevels.Count == 0 || (!testing && hidden)) return;
             var notice = pendingLevels[0];
             pendingLevels.RemoveAt(0);
             ShowLevelBanner(notice.Item1, notice.Item2, now);
@@ -438,7 +438,7 @@ namespace DockIsland
                 pendingLevels.RemoveAll(item => item.Item1 == LevelKind.Silent);
             }
             if (!settings.Volume) { volumeLevelDeferred = false; return; }
-            if (enteredSilent && changed && (testing || (dockRunning && !hidden)))
+            if (enteredSilent && changed && (testing || !hidden))
                 silentAlertPending = true;
             if (volume.IsMouseCaptureWithin || lyricsVolume.IsMouseCaptureWithin)
             {
@@ -448,7 +448,7 @@ namespace DockIsland
             if (silentVolume)
             {
                 volumeLevelDeferred = false;
-                if (silentAlertPending && (testing || (dockRunning && !hidden)))
+                if (silentAlertPending && (testing || !hidden))
                 {
                     silentAlertPending = false;
                     ShowLevelBanner(LevelKind.Silent, 0, now);
@@ -495,7 +495,7 @@ namespace DockIsland
 
         void ShowChargingNotice(int percent, DateTime now, PowerNotice notice = PowerNotice.Charging)
         {
-            if (!testing && (!dockRunning || hidden)) return;
+            if (!testing && hidden) return;
             if (chargingShown && currentPowerNotice != PowerNotice.LowBattery)
             {
                 if (notice == PowerNotice.LowBattery) pendingLowBattery = percent;
@@ -639,7 +639,6 @@ namespace DockIsland
             {
                 var readings = await Task.Run((Func<Dictionary<string, int>>)DisplayBrightness.Read);
                 nextBrightnessCheck = DateTime.UtcNow.AddMilliseconds(readings.Count == 0 ? 4000 : 320);
-                if (!dockRunning) return;
                 foreach (var reading in readings)
                 {
                     int previous;

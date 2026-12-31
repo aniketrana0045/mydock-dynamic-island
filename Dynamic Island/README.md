@@ -1,6 +1,6 @@
 # MyDock Dynamic Island
 
-Copy the entire **MyDockFinder 2024** folder to another Windows PC and run **Dock_64.exe** there. The launcher starts MyDockFinder from **Dock_64.original.exe** and starts Dynamic Island in the background from the same folder. The Island appears while MyDockFinder is running. The optional Windows sign-in task applies only to the PC where it was enabled.
+Keep the **Dynamic Island** and **Spotify Tab Extension** folders side by side on the Windows PC. Run **Dynamic Island\Dynamic Island.exe**. On each PC, turn on **Start with Windows** in Dynamic Island Settings once. Windows registers an Above Normal priority task for your account that starts the app at sign-in without an added delay.
 
 The pitch-black island stays above regular desktop windows at the top center of the selected display. It hides automatically while a video or game is full screen on that display and returns when you leave full screen.
 
@@ -20,9 +20,5 @@ The pitch-black island stays above regular desktop windows at the top center of 
 - The Windows tray icon opens the settings, shows or hides the island, or exits it.
 
 The app is a Windows companion with its own settings panel. Siri, AirDrop, iPhone Live Activities, and third-party macOS activity integrations are outside its scope. The Notifications button opens Windows Notification Center.
-
-The island has no pinned or running-app icon in this installation’s Dock. Its controls are available from the island itself and its notification-area menu.
-
-This copy's MyFinder styling sets the background opacity, blur, and wallpaper tint to zero. The regular MyFinder icons and Control Center controls still use MyDockFinder's own settings.
 
 To rebuild from source, run `Build.ps1` from PowerShell. The build uses the Windows .NET Framework compiler and needs no package downloads.

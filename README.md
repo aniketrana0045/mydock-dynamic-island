@@ -111,28 +111,6 @@ The integrated launcher is designed to start both MyDockFinder and Dynamic Islan
 - Windows Audio Integration
 - LRCLIB API
 
-## Project Structure
-
-```text
-MyDockFinder & Dynamic Island/
-├── Dock_64.exe
-├── Dock_64.original.exe
-├── Dynamic Island/
-│   ├── Dynamic Island.exe
-│   ├── Island.cs
-│   ├── IslandActivities.cs
-│   ├── IslandNotes.cs
-│   ├── IslandLyrics.cs
-│   ├── IslandAlarms.cs
-│   ├── AudioSpectrum.cs
-│   ├── BluetoothDevices.cs
-│   ├── WindowsIntegration.cs
-│   ├── PortableDockLauncher.cs
-│   └── Build.ps1
-├── themes/
-├── lang/
-└── config.ini
-```
 
 
 The build uses the Windows .NET Framework compiler without requiring additional package downloads.

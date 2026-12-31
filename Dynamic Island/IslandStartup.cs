@@ -69,7 +69,10 @@ namespace DockIsland
                 dynamic task = GetTask(Connect().GetFolder(@"\"), TaskName(UserSid()));
                 return IsIslandTask(task) && task.Enabled;
             }
-            catch (COMException) { return false; }
+            // A missing Task Scheduler entry, startup folder, or stale legacy
+            // path simply means startup is disabled. It should not surface as
+            // an error in the Island settings panel.
+            catch (Exception) { return false; }
         }
 
         public static void MigrateLegacy()
@@ -82,17 +85,24 @@ namespace DockIsland
             if (enabled)
             {
                 try { EnableFastStartup(); }
-                catch (COMException)
+                catch (Exception)
                 {
                     using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
                         key.SetValue(RunName, LegacyCommand);
                 }
                 return;
             }
-            dynamic folder = Connect().GetFolder(@"\");
-            string name = TaskName(UserSid());
-            if (IsIslandTask(GetTask(folder, name))) folder.DeleteTask(name, 0);
-            RemoveLegacyEntry();
+            try
+            {
+                dynamic folder = Connect().GetFolder(@"\");
+                string name = TaskName(UserSid());
+                if (IsIslandTask(GetTask(folder, name))) folder.DeleteTask(name, 0);
+            }
+            catch (Exception)
+            {
+                if (!HasLegacyEntry()) throw;
+            }
+            finally { RemoveLegacyEntry(); }
         }
 
         static void EnableFastStartup()

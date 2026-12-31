@@ -21,6 +21,7 @@ namespace DockIsland
         TextBox alarmName;
         IslandAlarm editingAlarm;
         int selectedDays;
+        bool alarmReadFailed;
 
         void BuildAlarmPane()
         {
@@ -28,12 +29,13 @@ namespace DockIsland
             if (!testing)
             {
                 try { alarms.AddRange(IslandData.ReadAlarms(IslandData.FilePath("alarms.txt"))); }
-                catch (IOException) { alarmStatus.Text = "Could not read saved alarms."; }
-                catch (UnauthorizedAccessException) { alarmStatus.Text = "Could not access saved alarms."; }
+                catch (IOException) { alarmReadFailed = true; alarmStatus.Text = "Could not read saved alarms."; }
+                catch (UnauthorizedAccessException) { alarmReadFailed = true; alarmStatus.Text = "Could not access saved alarms."; }
             }
 
             var listHeading = new DockPanel { Margin = new Thickness(7, 3, 7, 7) };
             var add = AlarmEditorAction("+", "Add alarm", TimerButtonFill, TimerGauge.Accent, () => OpenAlarmEditor(null));
+            add.IsEnabled = !alarmReadFailed;
             DockPanel.SetDock(add, Dock.Right);
             listHeading.Children.Add(add);
             listHeading.Children.Add(Label("Alarms", 16, White));
@@ -237,6 +239,11 @@ namespace DockIsland
         bool SaveAlarms()
         {
             if (testing) return true;
+            if (alarmReadFailed)
+            {
+                alarmStatus.Text = "Could not access saved alarms.";
+                return false;
+            }
             try { IslandData.WriteAlarms(IslandData.FilePath("alarms.txt"), alarms); return true; }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }

@@ -104,6 +104,70 @@ namespace DockIsland
             return false;
         }
 
+        // Read the peak level of the calling app's own Windows audio session.
+        // This keeps the call visualizer independent from music playback.
+        internal static double CallAudioLevel(string source)
+        {
+            if (String.IsNullOrWhiteSpace(source)) return 0;
+            foreach (int role in new[] { 2, 1 })
+            {
+                try
+                {
+                    var peak = AudioVolume.WithDefaultDevice(device =>
+                    {
+                        object manager = null;
+                        CallSessionEnumerator sessions = null;
+                        double value = 0;
+                        try
+                        {
+                            var id = typeof(CallSessionManager).GUID;
+                            device.Activate(ref id, 23, IntPtr.Zero, out manager);
+                            ((CallSessionManager)manager).GetSessionEnumerator(out sessions);
+                            int count;
+                            sessions.GetCount(out count);
+                            for (int index = 0; index < count; index++)
+                            {
+                                object session = null;
+                                try
+                                {
+                                    sessions.GetSession(index, out session);
+                                    var control = session as CallSessionControl;
+                                    if (control == null) continue;
+                                    uint owner;
+                                    bool belongsToCall = control.GetProcessId(out owner) >= 0 && IsCallProcess(owner, source);
+                                    if (!belongsToCall)
+                                    {
+                                        string identifier;
+                                        control.GetSessionIdentifier(out identifier);
+                                        var package = source == "WhatsApp" ? "5319275A.WhatsAppDesktop" : "Microsoft.YourPhone";
+                                        belongsToCall = identifier != null
+                                            && identifier.IndexOf(package, StringComparison.OrdinalIgnoreCase) >= 0;
+                                    }
+                                    if (!belongsToCall) continue;
+                                    var meter = session as AudioMeterInformation;
+                                    if (meter == null) continue;
+                                    float sample;
+                                    if (meter.GetPeakValue(out sample) >= 0) value = Math.Max(value, sample);
+                                }
+                                finally { if (session != null) Marshal.ReleaseComObject(session); }
+                            }
+                            return value;
+                        }
+                        finally
+                        {
+                            if (sessions != null) Marshal.ReleaseComObject(sessions);
+                            if (manager != null) Marshal.ReleaseComObject(manager);
+                        }
+                    }, flow: 1, role: role);
+                    if (peak > 0.002) return peak;
+                }
+                catch (COMException) { }
+                catch (InvalidCastException) { }
+                catch (InvalidOperationException) { }
+            }
+            return 0;
+        }
+
         static bool IsCallProcess(uint pid, string source)
         {
             if (pid == 0) return false;
@@ -155,6 +219,12 @@ namespace DockIsland
             void GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string identifier);
             void GetSessionInstanceIdentifier(out IntPtr identifier);
             [PreserveSig] int GetProcessId(out uint pid);
+        }
+
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface AudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float value);
         }
 
         static string CallSource(string name)
@@ -226,7 +296,7 @@ namespace DockIsland
         }
 
         static readonly Regex outgoingPrompt = new Regex(
-            @"^(?<status>Calling|Dialing|Dialling|Ringing|Connecting)(?:[.…]+|s+(?<recipient>S.*?))?$|^Outgoing (?:(?:voice|audio|video) )?call(?: to (?<recipient>S.*))?$",
+            @"^(?<status>Calling|Dialing|Dialling|Ringing|Connecting)(?:[.…]+|\s+(?<recipient>\S.*?))?$|^Outgoing (?:(?:voice|audio|video) )?call(?: to (?<recipient>\S.*))?$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         internal static string ReadOutgoingStatus(string text, out string recipient)
@@ -265,7 +335,8 @@ namespace DockIsland
         {
             var windows = new List<IntPtr>();
             EnumWindows((window, unused) => {
-                if (IsWindowVisible(window) && !IsIconic(window)) windows.Add(window);
+                if (IsWindowVisible(window) && (!IsIconic(window) || (tracked != null && tracked.InProgress && window == tracked.Window)))
+                    windows.Add(window);
                 return true;
             }, IntPtr.Zero);
             IncomingCall ringing = null;
@@ -303,7 +374,10 @@ namespace DockIsland
                 if (!nativeCallWindow || (call != null && (call.InProgress
                     ? call.Microphone != null && call.HangUp != null
                     : call.Decline != null || !call.DeclineBounds.IsEmpty))) return call;
-                if (source == "WhatsApp")
+                Rect inspectRect;
+                bool compactWindow = GetWindowRect(window, out inspectRect)
+                    && (inspectRect.Right - inspectRect.Left <= 720 || inspectRect.Bottom - inspectRect.Top <= 600);
+                if (source == "WhatsApp" && (call != null || tracked != null || compactWindow || HasCallCaptureSession(source)))
                 {
                     var rawCall = InspectCallSurface(window, window, source, true, true, tracked);
                     if (rawCall != null)
@@ -619,7 +693,7 @@ namespace DockIsland
 
         static System.Windows.Rect FindRenderedHangUp(IntPtr handle, System.Windows.Rect window)
         {
-            if (window.IsEmpty || window.Width < 180 || window.Height < 150 || window.Width > 3000 || window.Height > 2200)
+            if (window.IsEmpty || window.Width < 180 || window.Height < 150 || window.Width > 7680 || window.Height > 4320)
                 return System.Windows.Rect.Empty;
             try
             {
@@ -654,7 +728,7 @@ namespace DockIsland
 
         static bool HasRedButtonFill(IntPtr handle, System.Windows.Rect window, System.Windows.Rect button)
         {
-            if (window.Width > 3000 || window.Height > 2200) return false;
+            if (window.Width > 7680 || window.Height > 4320) return false;
             try
             {
                 using (var bitmap = new System.Drawing.Bitmap((int)window.Width, (int)window.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
@@ -704,7 +778,7 @@ namespace DockIsland
             int width = window.Right - window.Left, height = window.Bottom - window.Top;
             var crop = new System.Drawing.Rectangle((int)bounds.Left - window.Left, (int)bounds.Top - window.Top,
                 (int)bounds.Width, (int)bounds.Height);
-            if (width <= 0 || height <= 0 || width > 1900 || height > 1900
+            if (width <= 0 || height <= 0 || width > 7680 || height > 4320
                 || !new System.Drawing.Rectangle(0, 0, width, height).Contains(crop)) return null;
             try
             {
@@ -839,22 +913,41 @@ namespace DockIsland
 
         static async Task<bool> DeclineWhatsAppCallAsync(IncomingCall expected)
         {
-            var ringing = InspectCallWindow(expected.Window, expected);
+            var ringing = FindWhatsAppRinging(expected);
             if (ringing == null || ringing.InProgress || !expected.IsSameCall(ringing)) return false;
             if (ringing.Decline != null && InvokeCallControl(ringing.Decline)
                 && await WaitForIncomingPopupToClose(expected)) return true;
 
-            ringing = InspectCallWindow(expected.Window, expected);
+            ringing = FindWhatsAppRinging(expected);
             if (ringing == null || ringing.InProgress || !expected.IsSameCall(ringing)) return false;
             if (!ClickCallControl(ringing.Window, ringing.DeclineBounds))
             {
                 SetForegroundWindow(ringing.Window);
                 await Task.Delay(130);
-                ringing = InspectCallWindow(expected.Window, expected);
+                ringing = FindWhatsAppRinging(expected);
                 if (ringing == null || ringing.InProgress || !expected.IsSameCall(ringing)
                     || !ClickCallControl(ringing.Window, ringing.DeclineBounds)) return false;
             }
             return await WaitForIncomingPopupToClose(expected);
+        }
+
+        static IncomingCall FindWhatsAppRinging(IncomingCall expected)
+        {
+            var windows = new List<IntPtr>();
+            if (expected.Window != IntPtr.Zero) windows.Add(expected.Window);
+            if (expected.MainCallWindow != IntPtr.Zero && !windows.Contains(expected.MainCallWindow))
+                windows.Add(expected.MainCallWindow);
+            EnumWindows((window, unused) => {
+                if (IsWindowVisible(window) && !IsIconic(window) && !windows.Contains(window) && IsWhatsAppWindow(window))
+                    windows.Add(window);
+                return true;
+            }, IntPtr.Zero);
+            foreach (var window in windows)
+            {
+                var call = InspectCallWindow(window, expected);
+                if (call != null && !call.InProgress && expected.IsSameCall(call)) return call;
+            }
+            return null;
         }
 
         static async Task<bool> WaitForIncomingPopupToClose(IncomingCall expected)
@@ -1102,8 +1195,11 @@ namespace DockIsland
         const string CallMicGlyph = "M 7,7 A 3,3 0 0 1 13,7 L 13,11 A 3,3 0 1 1 7,11 Z M 4,10 L 4,11 A 6,6 0 0 0 16,11 L 16,10 M 10,17 L 10,20 M 7,20 L 13,20";
         const string CallMicMutedGlyph = "M 2,2 L 18,19 M 7,6 A 3,3 0 0 1 13,7 L 13,10 M 7,11 A 3,3 0 0 0 10,14 M 4,10 L 4,11 A 6,6 0 0 0 11,17 M 16,11 L 16,10 M 10,17 L 10,20 M 7,20 L 13,20";
         IncomingCall incomingCall, handledCall;
-        DateTime nextCallCheck, callPreviewUntil, callHoverCloseAt, pickupPendingUntil, lastCallEvidence;
+        DateTime nextCallCheck, callPreviewUntil, callHoverCloseAt, pickupPendingUntil, lastCallEvidence, nextCallAudioPoll;
         readonly AudioBars callBars = new AudioBars(27, 15, compactMotion: true);
+        double callVisualizerPhase;
+        volatile float callAudioLevel;
+        bool callAudioPolling;
         long connectedCallStart;
         bool callPolling, respondingToCall, callExpanded, callHoverExpanded, suppressCallHover;
         bool callLyricsMode, callLyricsWasOpen, callToolsOpen;
@@ -1115,6 +1211,7 @@ namespace DockIsland
         bool ShowingCompactCall { get { return ShowingCall && incomingCall.Connected && !callExpanded; } }
         bool ShowingCallTools { get { return ShowingCall && !fullScreen && callToolsOpen && !callLyricsMode; } }
         bool ShowingCallMediaPlayer { get { return ShowingCall && !fullScreen && callExpanded
+            && !SearchOpen
             && (callLyricsMode || (incomingCall.InProgress && callHoverExpanded && !callToolsOpen))
             && minimizedMediaIdentity == null
             && (track != null || CallSpotifyTrack() != null || (callMediaPanel != null && callMediaPanel.Visibility == Visibility.Visible
@@ -1226,7 +1323,7 @@ namespace DockIsland
         async void PollIncomingCall(DateTime now)
         {
             if (callPolling || now < nextCallCheck || respondingToCall || changingCallMicrophone) return;
-            nextCallCheck = now.AddMilliseconds(800);
+            nextCallCheck = now.AddMilliseconds(incomingCall != null ? 600 : 1800);
             callPolling = true;
             int microphoneChange = callMicrophoneChange;
             try
@@ -1234,13 +1331,14 @@ namespace DockIsland
                 var previous = incomingCall;
                 var call = await Task.Run(() => {
                     var found = WindowsDesktop.ReadCallForIsland(previous);
-                    if (previous != null && !previous.Outgoing
+                    if (previous != null
                         && (found == null || previous.Connected && !found.Connected && previous.IsSameCall(found))
                         && WindowsDesktop.HasCallCaptureSession(previous.Source))
                     {
                         return new IncomingCall { Source = previous.Source, Caller = previous.Caller, Window = previous.Window,
                             ProcessId = previous.ProcessId, VideoSurfaceWithoutCaller = previous.VideoSurfaceWithoutCaller,
-                            Connected = true, Avatar = previous.Avatar, AvatarFrame = previous.AvatarFrame,
+                            Connected = !previous.Outgoing, OutgoingStatus = previous.OutgoingStatus,
+                            Avatar = previous.Avatar, AvatarFrame = previous.AvatarFrame,
                             CompactSurface = previous.CompactSurface, MicrophoneMuted = previous.MicrophoneMuted,
                             MainCallWindow = previous.MainCallWindow };
                     }
@@ -1258,6 +1356,14 @@ namespace DockIsland
                     return found;
                 });
                 if (respondingToCall || microphoneChange != callMicrophoneChange) return;
+                // Opening Search can temporarily move WhatsApp's call surface out
+                // of the UI-automation tree.  Never turn that intentional overlay
+                // gap into a completed outgoing call while Search owns the Island.
+                if (SearchOpen && previous != null && call == null)
+                {
+                    lastCallEvidence = now;
+                    return;
+                }
                 if (handledCall != null)
                 {
                     if (handledCall.IsSameCall(call) && handledCall.Connected == call.Connected
@@ -1269,20 +1375,42 @@ namespace DockIsland
                     lastCallEvidence = now;
                     pickupPendingUntil = DateTime.MinValue;
                 }
-                else if (previous != null && previous.Connected && (call == null || previous.IsSameCall(call))
-                    && (now < pickupPendingUntil || now - lastCallEvidence < TimeSpan.FromSeconds(2)))
+                const double callEvidenceGraceSeconds = 6;
+                // WhatsApp rebuilds its call window while ringing and when switching
+                // between the compact and full call surfaces.  During that refresh
+                // UI Automation can return no window for a few polling cycles.  Do
+                // not turn that short gap into a false "Call Ended" notice.
+                if (previous != null && previous.Connected && (call == null || previous.IsSameCall(call))
+                    && (now < pickupPendingUntil || now - lastCallEvidence < TimeSpan.FromSeconds(callEvidenceGraceSeconds)))
                     return;
                 else if (call != null) lastCallEvidence = now;
-                else if (previous != null && now - lastCallEvidence < TimeSpan.FromSeconds(2)) return;
+                else if (previous != null && now - lastCallEvidence < TimeSpan.FromSeconds(callEvidenceGraceSeconds)) return;
                 UpdateIncomingCall(call);
             }
             finally { callPolling = false; }
         }
 
+        async void SampleCallAudioLevel(string source)
+        {
+            var now = DateTime.UtcNow;
+            if (callAudioPolling || now < nextCallAudioPoll || String.IsNullOrWhiteSpace(source)) return;
+            nextCallAudioPoll = now.AddMilliseconds(65);
+            callAudioPolling = true;
+            try
+            {
+                double peak = await Task.Run(() => WindowsDesktop.CallAudioLevel(source));
+                callAudioLevel = ShowingCompactCall ? (float)peak : 0f;
+            }
+            catch (Exception) { callAudioLevel = 0f; }
+            finally { callAudioPolling = false; }
+        }
+
         void UpdateIncomingCall(IncomingCall call, bool announceEnd = true, bool confirmedDecline = false)
         {
             if (incomingCall == null && call == null) return;
-            bool callEnded = announceEnd && call == null && (incomingCall.InProgress || confirmedDecline);
+            if (call == null) callAudioLevel = 0f;
+            bool callEnded = announceEnd && !SearchOpen && call == null
+                && (incomingCall.InProgress || confirmedDecline);
             bool sameCall = incomingCall != null && incomingCall.IsSameCall(call);
             if (sameCall)
             {
@@ -1325,8 +1453,8 @@ namespace DockIsland
                 UpdateCallControls(call);
                 UpdateCallAvatar(call.Avatar);
             }
-            shell.Visibility = ShowingAlertBubbles ? Visibility.Collapsed : Visibility.Visible;
-            alertLayout.Visibility = ShowingAlertBubbles ? Visibility.Visible : Visibility.Collapsed;
+            shell.Visibility = ShowingAlertBubbles && !SearchOpen ? Visibility.Collapsed : Visibility.Visible;
+            alertLayout.Visibility = ShowingAlertBubbles && !SearchOpen ? Visibility.Visible : Visibility.Collapsed;
             RenderAlertActivities();
             ResizeIsland(requestedWidth);
         }
@@ -1399,7 +1527,7 @@ namespace DockIsland
 
         void OnCallToolsRightClick(object sender, MouseButtonEventArgs e)
         {
-            if (!ShowingCall || fullScreen || temporarilyHidden) return;
+            if (!ShowingCall || SearchOpen || fullScreen || temporarilyHidden) return;
             e.Handled = true;
             if (callToolsOpen)
             {
@@ -1438,7 +1566,7 @@ namespace DockIsland
 
         void BeginActiveCallHover()
         {
-            if (!ShowingCall || callToolsOpen || suppressCallHover || temporarilyHidden) return;
+            if (!ShowingCall || SearchOpen || callToolsOpen || suppressCallHover || temporarilyHidden) return;
             callHoverCloseAt = DateTime.MaxValue;
             if (callHoverExpanded) return;
             PrepareCallPanelTransition();
@@ -1525,7 +1653,11 @@ namespace DockIsland
             if (!lyricsOpen)
             {
                 lyricsOpen = true;
-                if (!testing) CompositionTarget.Rendering += AnimateLyricMotion;
+                if (!testing)
+                {
+                    CompositionTarget.Rendering -= AnimateLyricMotion;
+                    CompositionTarget.Rendering += AnimateLyricMotion;
+                }
                 FollowCurrentLyric(true);
             }
             RenderAlertActivities();
@@ -1557,7 +1689,8 @@ namespace DockIsland
                     if (answer)
                     {
                         pickupPendingUntil = DateTime.UtcNow.AddSeconds(7);
-                        UpdateIncomingCall(new IncomingCall { Window = call.Window, Source = call.Source, Caller = call.Caller,
+                        UpdateIncomingCall(new IncomingCall { Window = call.Window, ProcessId = call.ProcessId,
+                            MainCallWindow = call.MainCallWindow, Source = call.Source, Caller = call.Caller,
                             Connected = true, Avatar = call.Avatar, AvatarFrame = call.AvatarFrame });
                     }
                     else

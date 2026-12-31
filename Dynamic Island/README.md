@@ -1,6 +1,6 @@
 # MyDock Dynamic Island
 
-Keep the **Dynamic Island** and **Spotify Tab Extension** folders side by side on the Windows PC. Run **Dynamic Island\Dynamic Island.exe**. On each PC, turn on **Start with Windows** in Dynamic Island Settings once. Windows registers an Above Normal priority task for your account that starts the app at sign-in without an added delay.
+Run **Dynamic Island\Dynamic Island.exe**. On each PC, turn on **Start with Windows** in Dynamic Island Settings once. Windows registers an Above Normal priority task for your account that starts the app at sign-in without an added delay.
 
 The pitch-black island stays above regular desktop windows at the top center of the selected display. It hides automatically while a video or game is full screen on that display and returns when you leave full screen.
 
@@ -10,7 +10,7 @@ The pitch-black island stays above regular desktop windows at the top center of 
 - The **Timer** tab has separate hours, minutes, and seconds wheels. Scroll, drag, or use the arrow keys to set the duration, then click **Start**. A running timer has its own orange ring beside the music pill. Hover for pause and cancel, or click its countdown to open the segmented progress view.
 - New Bluetooth connections show a three-second banner. Earbuds use an earbuds pictogram. The battery reading is shown when Windows supplies it for that device.
 - Changes to Windows brightness and output volume show a two-second level bar. Playing media and running timers keep their own bubbles beside it, and the previous Island view returns when the level bar closes. Brightness alerts use the display levels reported by Windows.
-- Right-click the island for **Timer**, **Clock (Alarms)**, **Clipboard**, **Notes**, and **Music**, in that order. The Music tab shows playback controls above your three latest songs and keeps their listening positions locally. **Play** tries the existing source player first and opens the saved song link when needed. **Ctrl+Alt+Space** opens app search.
+- Right-click the island for **Timer**, **Clock (Alarms)**, **Clipboard**, **Notes**, and **Music**, in that order. The **Music** tab embeds Spotify directly (using Microsoft Edge WebView2) so anyone can log in with their own Spotify account and play songs right inside the tab without any browser extension, or switch to **Recent** for playback controls above your three latest songs. **Ctrl+Alt+Space** opens app search.
 - Clipboard shows the five most recent copied images or text items as square cards in one row. Click a card to copy it, use **Clear history** to clear the island’s list, or use **Expand** to open Windows Clipboard History (**Win+V**). Screenshots larger than 2560 pixels on either side are scaled in the island’s history. The island starts collecting when it is running and does not import Windows clipboard history.
 - **Notes** shows an autosaving local list. Click **+** to write a note or select a list entry to edit it. The first line becomes its title. **Save** saves the note and returns to the list.
 - In **Alarms**, add or edit an alarm with the hour, minute, and AM/PM wheels. Choose weekdays to repeat or leave them clear for a one-time alarm.

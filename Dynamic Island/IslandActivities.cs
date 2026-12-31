@@ -104,7 +104,7 @@ namespace DockIsland
         Grid bluetoothBatteryDisplay;
         TimerWheel timerHours, timerMinutes, timerSeconds;
         IInputElement bluetoothFocus;
-        bool showingTimer, timerDetailsOpen, bluetoothBusy, bluetoothShown, mediaTogglePlaying;
+        bool showingTimer, timerDetailsOpen, bluetoothBusy, bluetoothShown, bluetoothErrorShown, mediaTogglePlaying;
         double requestedWidth = IdleWidth;
         DateTime nextBluetooth, bluetoothUntil;
         int bluetoothGeneration;
@@ -419,7 +419,7 @@ namespace DockIsland
         async void PollBluetooth(DateTime now)
         {
             if (bluetoothBusy || now < nextBluetooth) return;
-            nextBluetooth = now.AddMilliseconds(1600);
+            nextBluetooth = now.AddMilliseconds(8000);
             bluetoothBusy = true;
             int generation = bluetoothGeneration;
             try
@@ -428,10 +428,17 @@ namespace DockIsland
                 {
                     // Give the watcher time to enumerate existing connections before arming banners.
                     bluetoothDevices = new BluetoothDevices();
+                    if (!bluetoothDevices.WatcherStarted && !String.IsNullOrEmpty(bluetoothDevices.WatcherError) && !bluetoothErrorShown)
+                    {
+                        bluetoothErrorShown = true;
+                        status.Text = "Bluetooth watcher unavailable: " + bluetoothDevices.WatcherError;
+                    }
                     return;
                 }
                 var devices = await bluetoothDevices.ReadAsync();
                 if (generation != bluetoothGeneration) return;
+                if (devices.Any(device => !device.Battery.HasValue))
+                    nextBluetooth = DateTime.UtcNow.AddMilliseconds(4000);
                 foreach (var change in bluetoothConnections.Update(devices))
                     if (!hidden) bluetoothQueue.Enqueue(change);
                 if (currentBluetoothChange != null && currentBluetoothChange.Connected)

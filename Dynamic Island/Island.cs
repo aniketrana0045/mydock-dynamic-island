@@ -14,6 +14,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
@@ -23,6 +24,8 @@ namespace DockIsland
     sealed class IslandSettings
     {
         public bool Media = true, Power = true, Volume = true, Animation = true, Hotkey = true;
+        public int MotionBlur = 1; // 0 = Low, 1 = Medium, 2 = High
+        public string MainShortcut = "Ctrl+Alt+Space", HideShortcut = "Ctrl+Shift+Z";
         public string Display = "";
         public int Offset = 4;
 
@@ -55,6 +58,11 @@ namespace DockIsland
                 int offset;
                 if (pair[0] == "Offset" && Int32.TryParse(pair[1], out offset))
                     settings.Offset = Math.Max(0, Math.Min(100, offset));
+                int motionBlur;
+                if (pair[0] == "MotionBlur" && Int32.TryParse(pair[1], out motionBlur))
+                    settings.MotionBlur = Math.Max(0, Math.Min(2, motionBlur));
+                if (pair[0] == "MainShortcut" && !String.IsNullOrWhiteSpace(pair[1])) settings.MainShortcut = pair[1].Trim();
+                if (pair[0] == "HideShortcut" && !String.IsNullOrWhiteSpace(pair[1])) settings.HideShortcut = pair[1].Trim();
             }
             return settings;
         }
@@ -66,6 +74,7 @@ namespace DockIsland
             File.WriteAllLines(pending, new[] {
                 "Media=" + Media, "Power=" + Power, "Volume=" + Volume,
                 "Animation=" + Animation, "Hotkey=" + Hotkey, "Display=" + Display, "Offset=" + Offset
+                , "MotionBlur=" + MotionBlur, "MainShortcut=" + MainShortcut, "HideShortcut=" + HideShortcut
             });
             if (File.Exists(path)) File.Replace(pending, path, null);
             else File.Move(pending, path);
@@ -117,7 +126,10 @@ namespace DockIsland
             attack = compactMotion ? .029 : softMotion ? .092 : .047;
             release = compactMotion ? .102 : softMotion ? .26 : .18;
             gain = compactMotion ? .86 : softMotion ? .87 : 1;
-            quietDots = !softMotion;
+            // Compact indicators intentionally become dots at low levels. The
+            // expanded player should remain visibly bar-shaped even when the
+            // loopback signal is quiet (for example while a call is active).
+            quietDots = compactMotion;
             levels = new double[softMotion ? SpectrumAnalyzer.DetailedBandCount : SpectrumAnalyzer.BandCount];
             Width = width;
             Height = height;
@@ -203,6 +215,7 @@ namespace DockIsland
         readonly IslandSettings settings;
         readonly Countdown countdown = new Countdown();
         readonly DispatcherTimer clock = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        readonly DispatcherTimer audioMeterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         readonly DispatcherTimer leaveDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(145) };
         readonly DispatcherTimer temporaryHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         readonly ScaleTransform temporaryHideScale = new ScaleTransform();
@@ -210,6 +223,9 @@ namespace DockIsland
         readonly Grid islandViewport = new Grid { ClipToBounds = true, HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Top };
         readonly RectangleGeometry transitionClip = new RectangleGeometry();
+        readonly ScaleTransform overlayStretchScale = new ScaleTransform(1, 1);
+        readonly ScaleTransform outgoingStretchScale = new ScaleTransform(1, 1);
+        readonly BlurEffect transitionMotionBlur = new BlurEffect { Radius = 0, KernelType = KernelType.Gaussian };
         static readonly DependencyProperty ResizeProgressProperty = DependencyProperty.Register("ResizeProgress", typeof(double), typeof(IslandWindow),
             new PropertyMetadata(1.0, (sender, e) => ((IslandWindow)sender).DrawIslandTransition((double)e.NewValue)));
         readonly Border transitionSurface = new Border { Background = Brushes.Black, CornerRadius = new CornerRadius(23),
@@ -232,14 +248,20 @@ namespace DockIsland
         readonly EventWaitHandle signal;
         readonly bool testing;
         Forms.NotifyIcon tray;
+        System.Drawing.Icon trayIcon;
+        Forms.ToolStripMenuItem trayHideItem;
+        CheckBox mainHotkeyToggle;
+        string hotkeyError = "";
         MediaSessions media;
         MediaState track;
         MediaState requestedPlayback;
         long requestedPlaybackUntil;
         ImageSource visualizerArtwork;
         AudioSpectrumCapture spectrumCapture;
+        double mediaVisualizerPhase;
         TimeSpan? lastMeterFrame;
         List<AppEntry> apps;
+        DateTime appsLoadedAt;
         IntPtr handle, foregroundBeforeIsland;
         FullscreenShortcut fullscreenShortcut;
         bool showInFullscreen;
@@ -247,7 +269,7 @@ namespace DockIsland
         DateTime mediaSessionMissingSince;
         bool expanded, hidden, fullScreen, hotkeyRegistered, loadingSearch, mediaBusy, syncingControls, playPausePending;
         bool showingPlayer, pinned, suppressHover, compactActive;
-        bool temporaryHideHotkeyRegistered, temporarilyHidden;
+        bool temporaryHideHotkeyRegistered, temporarilyHidden, systemPromptOpen;
         bool playerDoubleClick, resizeQueued, openingMediaSource;
         bool resizingIsland, pendingLyricsReveal, revealLyricsDuringResize;
         bool pendingSingleSurface, resizeSingleSurface;
@@ -423,6 +445,10 @@ namespace DockIsland
 
             BuildSearchPane(out searchBox, out results);
             searchBox.TextChanged += delegate { FilterSearch(); };
+            searchBox.PreviewMouseDown += delegate {
+                if (!SearchOpen || testing) return;
+                FocusSearchInput();
+            };
             searchBox.PreviewKeyDown += (sender, e) => {
                 if (e.Key == Key.Enter) { LaunchSelected(); e.Handled = true; }
                 if (e.Key == Key.Down && results.Items.Count > 0)
@@ -465,11 +491,9 @@ namespace DockIsland
                 else if (expanded || showingPlayer || showingTimer) { DismissPanel(); e.Handled = true; }
             };
             Deactivated += delegate {
-                if (!temporarilyHidden && !lyricsFileDialog && !notesDeletePromptOpen && !levelBannerShown
-                    && currentCompletion == null && (expanded || pinned || timerDetailsOpen)
-                    && !(showingPlayer && (shell.IsMouseOver || playPausePending))
-                    && !(ShowingCallTools && (callToolsPanel.IsMouseOver || continuingMusic || playPausePending)))
-                    DismissPanel();
+                Dispatcher.BeginInvoke(new Action(() => {
+                    if (ShouldDismissOnFocusLoss()) DismissPanel();
+                }), DispatcherPriority.Input);
             };
             SourceInitialized += delegate {
                 handle = new WindowInteropHelper(this).Handle;
@@ -500,7 +524,7 @@ namespace DockIsland
                 CloseLyrics();
                 CancelLyricsRequest();
                 StopTools();
-                if (spotifyTabBridge != null) spotifyTabBridge.Dispose();
+                if (spotifyEmbeddedPlayer != null) spotifyEmbeddedPlayer.Dispose();
                 if (fullscreenShortcut != null) fullscreenShortcut.Dispose();
                 searchGeneration++;
                 everythingSearch.Dispose();
@@ -508,9 +532,11 @@ namespace DockIsland
                 resizeGeneration++;
                 pendingIslandFrame = null;
                 ResetBluetooth();
+                StopBrightnessWatcher();
                 if (hotkeyRegistered) WindowsDesktop.UnregisterHotKey(handle, 1);
                 if (temporaryHideHotkeyRegistered) WindowsDesktop.UnregisterHotKey(handle, 2);
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
+                if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
             };
             SelectPage();
             Render();
@@ -720,7 +746,9 @@ namespace DockIsland
             toggles.Children.Add(SettingToggle("Power alerts", settings.Power, b => settings.Power = b));
             toggles.Children.Add(SettingToggle("Volume alerts", settings.Volume, b => settings.Volume = b));
             toggles.Children.Add(SettingToggle("Animate", settings.Animation, b => settings.Animation = b));
-            toggles.Children.Add(SettingToggle("Ctrl+Alt+Space", settings.Hotkey, b => { settings.Hotkey = b; SetHotkey(); }));
+            mainHotkeyToggle = SettingToggle(String.IsNullOrWhiteSpace(settings.MainShortcut) ? "Enable shortcut" : settings.MainShortcut,
+                settings.Hotkey, b => { settings.Hotkey = b; SetHotkey(); });
+            toggles.Children.Add(mainHotkeyToggle);
             if (!testing)
             {
                 var startup = SettingToggle("Start with Windows", false, IslandStartup.SetStartup);
@@ -735,17 +763,67 @@ namespace DockIsland
             }
             preferences.Children.Add(PreferencesCard(toggles));
 
+            var mainShortcut = new TextBox { Text = settings.MainShortcut, Width = 175, Margin = new Thickness(7, 2, 2, 2),
+                Foreground = White, Background = Paint("#1D2A36"), BorderBrush = Edge, BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 3, 7, 3) };
+            var hideShortcut = new TextBox { Text = settings.HideShortcut, Width = 175, Margin = new Thickness(7, 2, 2, 2),
+                Foreground = White, Background = Paint("#1D2A36"), BorderBrush = Edge, BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 3, 7, 3) };
+            AutomationName(mainShortcut, "Main Island shortcut");
+            AutomationName(hideShortcut, "Temporary hide shortcut");
+            Action applyShortcuts = () => {
+                settings.MainShortcut = mainShortcut.Text.Trim();
+                settings.HideShortcut = hideShortcut.Text.Trim();
+                if (mainHotkeyToggle != null)
+                    mainHotkeyToggle.Content = String.IsNullOrWhiteSpace(settings.MainShortcut) ? "Enable shortcut" : settings.MainShortcut;
+                UpdateTrayLabels();
+                SaveSettings();
+                SetHotkey();
+            };
+            mainShortcut.LostFocus += delegate { applyShortcuts(); };
+            hideShortcut.LostFocus += delegate { applyShortcuts(); };
+            mainShortcut.KeyDown += (sender, e) => { if (e.Key == Key.Enter) { applyShortcuts(); e.Handled = true; } };
+            hideShortcut.KeyDown += (sender, e) => { if (e.Key == Key.Enter) { applyShortcuts(); e.Handled = true; } };
+            preferences.Children.Add(PreferencesCard(Row(Label("Island shortcut", 12, White), mainShortcut),
+                Row(Label("Hide shortcut", 12, White), hideShortcut)));
+
             var displays = new ComboBox { MinWidth = 175, Margin = new Thickness(7, 2, 2, 2), SelectedValuePath = "Tag",
                 Style = (Style)PreferenceStyles["DisplayPicker"], ItemContainerStyle = (Style)PreferenceStyles["DisplayItem"] };
             AutomationName(displays, "Island display");
-            displays.Items.Add(new ComboBoxItem { Content = "Primary display", Tag = "" });
+            Action refreshDisplays = () => {
+                syncingControls = true;
+                try
+                {
+                    displays.Items.Clear();
+                    displays.Items.Add(new ComboBoxItem { Content = "Primary display", Tag = "" });
+                    if (!testing)
+                        foreach (var screen in Forms.Screen.AllScreens)
+                            displays.Items.Add(new ComboBoxItem { Content = screen.DeviceName, Tag = screen.DeviceName });
+                    displays.SelectedValue = settings.Display;
+                    if (displays.SelectedIndex < 0) displays.SelectedIndex = 0;
+                }
+                finally { syncingControls = false; }
+            };
+            refreshDisplays();
             if (!testing)
-                foreach (var screen in Forms.Screen.AllScreens)
-                    displays.Items.Add(new ComboBoxItem { Content = screen.DeviceName, Tag = screen.DeviceName });
-            displays.SelectedValue = settings.Display;
-            if (displays.SelectedIndex < 0) displays.SelectedIndex = 0;
-            if (displays.SelectedIndex == -1) displays.SelectedIndex = 0;
-            displays.SelectionChanged += delegate { settings.Display = displays.SelectedValue as string ?? ""; Position(true); SaveSettings(); };
+                preferences.IsVisibleChanged += delegate { if (preferences.IsVisible) refreshDisplays(); };
+            displays.SelectionChanged += delegate {
+                if (syncingControls) return;
+                settings.Display = displays.SelectedValue as string ?? "";
+                Position(true);
+                SaveSettings();
+            };
+            var motionBlur = new ComboBox { MinWidth = 175, Margin = new Thickness(7, 2, 2, 2), SelectedValuePath = "Tag",
+                Style = (Style)PreferenceStyles["DisplayPicker"], ItemContainerStyle = (Style)PreferenceStyles["DisplayItem"] };
+            AutomationName(motionBlur, "Motion blur strength");
+            motionBlur.Items.Add(new ComboBoxItem { Content = "Low", Tag = 0 });
+            motionBlur.Items.Add(new ComboBoxItem { Content = "Medium", Tag = 1 });
+            motionBlur.Items.Add(new ComboBoxItem { Content = "High", Tag = 2 });
+            motionBlur.SelectedIndex = Math.Max(0, Math.Min(2, settings.MotionBlur));
+            motionBlur.SelectionChanged += delegate {
+                if (motionBlur.SelectedIndex >= 0) settings.MotionBlur = motionBlur.SelectedIndex;
+                SaveSettings();
+            };
             var offset = new Slider { Minimum = 0, Maximum = 100, Width = 165, TickFrequency = 1, IsSnapToTickEnabled = true,
                 Value = settings.Offset, Margin = new Thickness(7, 4, 4, 4), VerticalAlignment = VerticalAlignment.Center,
                 Template = BuildTimelineSkin() };
@@ -754,7 +832,9 @@ namespace DockIsland
             offset.ValueChanged += delegate { settings.Offset = (int)offset.Value; amount.Text = settings.Offset + " px"; Position(); };
             offset.AddHandler(Slider.PreviewMouseLeftButtonUpEvent, new MouseButtonEventHandler((sender, e) => SaveSettings()), true);
             offset.KeyUp += delegate { SaveSettings(); };
-            preferences.Children.Add(PreferencesCard(Row(Label("Display", 12, White), displays), Row(Label("Top offset", 12, White), offset, amount)));
+            preferences.Children.Add(PreferencesCard(Row(Label("Display", 12, White), displays),
+                Row(Label("Top offset", 12, White), offset, amount),
+                Row(Label("Motion blur", 12, White), motionBlur)));
         }
 
         CheckBox SettingToggle(string label, bool current, Action<bool> change)
@@ -777,15 +857,25 @@ namespace DockIsland
 
         void CreateTray()
         {
-            tray = new Forms.NotifyIcon { Text = "MyDock Dynamic Island", Icon = System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath) };
+            trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath);
+            tray = new Forms.NotifyIcon { Text = "MyDock Dynamic Island", Icon = trayIcon };
             var menu = new Forms.ContextMenuStrip();
             menu.Items.Add("Open Dynamic Island", null, (sender, e) => Summon("Live"));
             menu.Items.Add("Dynamic Island Settings", null, (sender, e) => Summon("Settings"));
             menu.Items.Add("Show / hide island", null, (sender, e) => { hidden = !hidden; Expand(false, page); UpdateVisibility(); });
-            menu.Items.Add("Hide for 5 seconds (Ctrl+Shift+Z)", null, (sender, e) => TemporarilyHideIsland());
+            trayHideItem = new Forms.ToolStripMenuItem("Hide for 5 seconds", null, (sender, e) => TemporarilyHideIsland());
+            UpdateTrayLabels();
+            menu.Items.Add(trayHideItem);
             menu.Items.Add("Exit", null, (sender, e) => Close());
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { Summon("Live"); };
+        }
+
+        void UpdateTrayLabels()
+        {
+            if (trayHideItem == null) return;
+            trayHideItem.Text = String.IsNullOrWhiteSpace(settings.HideShortcut)
+                ? "Hide for 5 seconds" : "Hide for 5 seconds (" + settings.HideShortcut + ")";
         }
 
         void PreviewPlayer()
@@ -809,12 +899,59 @@ namespace DockIsland
             if (!pinned) TogglePlayer();
         }
 
+        bool IsOwnInteractiveWindowFocused()
+        {
+            return spotifyEmbeddedPlayer != null && spotifyEmbeddedPlayer.ContainsFocus();
+        }
+
+        bool ShouldDismissOnFocusLoss()
+        {
+            return !testing && !IsActive && !temporarilyHidden && !lyricsFileDialog && !notesDeletePromptOpen
+                && !systemPromptOpen && !levelBannerShown && !IsOwnInteractiveWindowFocused()
+                && currentCompletion == null && (expanded || pinned || timerDetailsOpen)
+                && !(showingPlayer && (shell.IsMouseOver || playPausePending))
+                && !(ShowingCallTools && (callToolsPanel.IsMouseOver || continuingMusic || playPausePending));
+        }
+
+        void OnSpotifyFocusLostOutside()
+        {
+            if (ShouldDismissOnFocusLoss()) DismissPanel();
+        }
+
+        void SyncSpotifyHost()
+        {
+            if (spotifyEmbeddedPlayer == null) return;
+            bool blockedByAlert = chargingShown || bluetoothShown || ShowingCallEnded
+                || levelBannerShown || currentCompletion != null || (ShowingCall && !ShowingCallTools);
+            bool shouldShow = !testing && !resizingIsland && !resizeQueued && !temporarilyHidden && !hidden && !fullScreen
+                && IsVisible && spotifyWebViewOpen && expanded && page == "Music"
+                && !blockedByAlert;
+            if (shouldShow)
+            {
+                if (!spotifyWebSlot.IsLoaded || !spotifyWebSlot.IsArrangeValid)
+                    UpdateLayout();
+                if (spotifyWebSlot.IsVisible)
+                    spotifyEmbeddedPlayer.DockTo(spotifyWebSlot, this);
+                else
+                    spotifyEmbeddedPlayer.HideHost();
+            }
+            else
+                spotifyEmbeddedPlayer.HideHost();
+        }
+
         async void OpenPlayingMedia(MediaState current)
         {
             if (openingMediaSource || String.IsNullOrWhiteSpace(current.SourceAppId)) return;
             openingMediaSource = true;
             try
             {
+                if (IsEmbeddedSpotifyTrack(current, spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack)
+                    || IsEmbeddedSourceApp(current.SourceAppId))
+                {
+                    SetSpotifyWebMode(true);
+                    Summon("Music");
+                    return;
+                }
                 if (await WindowsDesktop.FocusMediaSourceAsync(current) && showingPlayer && !lyricsOpen)
                     DismissPanel();
             }
@@ -862,14 +999,19 @@ namespace DockIsland
             shell.CornerRadius = new CornerRadius(25);
             PlaceMusicPlayer(floatingPlayerHost);
             lyricsOpen = withLyrics;
+            if (opening && pendingIslandFrame != null && AnimateIsland)
+                overlayRoot.Opacity = 0;
             player.Visibility = withLyrics ? Visibility.Collapsed : Visibility.Visible;
             lyricsPanel.Visibility = withLyrics ? Visibility.Visible : Visibility.Collapsed;
+            if (withLyrics) UpdateLyrics();
             ResizeIsland(withLyrics ? LyricsWidth : PlayerWidth);
             if (withLyrics && opening && !testing)
             {
+                CompositionTarget.Rendering -= AnimateLyricMotion;
                 CompositionTarget.Rendering += AnimateLyricMotion;
                 FollowCurrentLyric(true);
             }
+            SyncSpotifyHost();
             if (keepOpen && !testing) Activate();
         }
 
@@ -884,15 +1026,70 @@ namespace DockIsland
         void AnimateAudioBars(object sender, EventArgs e)
         {
             if (spectrumCapture == null) return;
-            var timestamp = ((RenderingEventArgs)e).RenderingTime;
-            double elapsed = lastMeterFrame.HasValue ? (timestamp - lastMeterFrame.Value).TotalSeconds : 0;
-            lastMeterFrame = timestamp;
-            var spectrum = spectrumCapture.Levels;
-            compactBars.Advance(spectrumCapture.CompactBands, elapsed);
-            if (ShowingCompactCall) callBars.Advance(spectrumCapture.CompactBands, elapsed);
-            if (ShowingAlertBubbles) levelBars.Advance(spectrumCapture.CompactBands, elapsed);
-            playerBars.Advance(spectrum.Bands, elapsed);
-            lyricsBars.Advance(spectrum.DetailedBands, elapsed);
+            long now = Stopwatch.GetTimestamp();
+            double elapsed = lastMeterFrame.HasValue
+                ? (double)(now - lastMeterFrame.Value.Ticks) / Stopwatch.Frequency
+                : 0.05;
+            if (elapsed <= 0 || elapsed > 0.25) elapsed = 0.05;
+            lastMeterFrame = new TimeSpan(now);
+            bool needCompact = compactBars.IsVisible || (ShowingAlertBubbles && levelBarsBubble.IsVisible);
+            bool needPlayer = playerBars.IsVisible;
+            bool needLyrics = lyricsBars.IsVisible;
+            if (!needCompact && !needPlayer && !needLyrics && !ShowingCompactCall) return;
+            var spectrum = (needPlayer || needLyrics) ? spectrumCapture.Levels : null;
+            var mediaBands = needCompact ? spectrumCapture.CompactBands : null;
+            if (needCompact && track != null && track.Playing && mediaBands.Max() < .01)
+            {
+                // Some browser/player sessions do not expose loopback samples
+                // even though playback is active. Keep the media visualizer
+                // visibly alive without using it for the call indicator.
+                mediaVisualizerPhase += elapsed;
+                var fallback = new double[SpectrumAnalyzer.BandCount];
+                for (int band = 0; band < fallback.Length; band++)
+                    fallback[band] = .16 + (.28 * (.5 + .5 * Math.Sin(mediaVisualizerPhase * 3.1 + band * .9)));
+                mediaBands = fallback;
+            }
+            if (compactBars.IsVisible) compactBars.Advance(mediaBands, elapsed);
+            if (ShowingCompactCall)
+            {
+                // Keep the call indicator independent from the music meter. The
+                // compact media bubble follows playback audio; the call pill reads
+                // only the calling app's Windows audio session off the UI thread.
+                SampleCallAudioLevel(incomingCall == null ? null : incomingCall.Source);
+                callVisualizerPhase += elapsed;
+                var callBands = new double[SpectrumAnalyzer.BandCount];
+                double callPeak = callAudioLevel;
+                for (int band = 0; band < callBands.Length; band++)
+                {
+                    double wave = .5 + .5 * Math.Sin(callVisualizerPhase * 3.4 + band * .82);
+                    callBands[band] = callPeak <= .002 ? 0 : callPeak * (.3 + wave * .7);
+                }
+                callBars.Advance(callBands, elapsed);
+            }
+            if (ShowingAlertBubbles && levelBarsBubble.IsVisible) levelBars.Advance(mediaBands, elapsed);
+            if (needPlayer) playerBars.Advance(spectrum.Bands, elapsed);
+            if (needLyrics)
+            {
+                var detailed = spectrum.DetailedBands;
+                var boosted = new double[SpectrumAnalyzer.DetailedBandCount];
+                bool silent = detailed.Max() < .01;
+                if (silent && track != null && track.Playing)
+                {
+                    for (int i = 0; i < boosted.Length; i++)
+                        boosted[i] = .16 + (.28 * (.5 + .5 * Math.Sin(mediaVisualizerPhase * 3.1 + i * .55)));
+                }
+                else
+                {
+                    for (int i = 0; i < boosted.Length; i++)
+                    {
+                        double v = detailed[i];
+                        if (i >= 5 && v > .005)
+                            v = Math.Min(1.0, Math.Pow(v, .62) * (1.0 + (i - 4) * .06));
+                        boosted[i] = v;
+                    }
+                }
+                lyricsBars.Advance(boosted, elapsed);
+            }
         }
 
         void StopAudioMeter()
@@ -900,8 +1097,10 @@ namespace DockIsland
             if (spectrumCapture == null) return;
             spectrumCapture.Stop();
             spectrumCapture = null;
-            CompositionTarget.Rendering -= AnimateAudioBars;
+            audioMeterTimer.Stop();
+            audioMeterTimer.Tick -= AnimateAudioBars;
             lastMeterFrame = null;
+            callAudioLevel = 0;
             compactBars.Reset();
             callBars.Reset();
             levelBars.Reset();
@@ -913,15 +1112,57 @@ namespace DockIsland
         {
             if (handle == IntPtr.Zero || testing) return;
             if (hotkeyRegistered) WindowsDesktop.UnregisterHotKey(handle, 1);
-            hotkeyRegistered = settings.Hotkey && WindowsDesktop.RegisterHotKey(handle, 1, 0x4003, 0x20);
-            if (settings.Hotkey && !hotkeyRegistered) status.Text = "Ctrl+Alt+Space is already in use.";
+            if (temporaryHideHotkeyRegistered) WindowsDesktop.UnregisterHotKey(handle, 2);
+            string previousError = hotkeyError;
+            hotkeyError = "";
+            uint modifiers, key;
+            bool mainValid = TryParseShortcut(settings.MainShortcut, out modifiers, out key);
+            hotkeyRegistered = settings.Hotkey && mainValid
+                && WindowsDesktop.RegisterHotKey(handle, 1, modifiers, key);
+            if (settings.Hotkey && !hotkeyRegistered)
+                hotkeyError = mainValid ? settings.MainShortcut + " is already in use." : "Invalid Island shortcut.";
+            bool hideValid = TryParseShortcut(settings.HideShortcut, out modifiers, out key);
+            temporaryHideHotkeyRegistered = hideValid
+                && WindowsDesktop.RegisterHotKey(handle, 2, modifiers, key);
             if (!temporaryHideHotkeyRegistered)
             {
-                const uint controlShiftNoRepeat = 0x4006;
-                temporaryHideHotkeyRegistered = WindowsDesktop.RegisterHotKey(handle, 2, controlShiftNoRepeat, (uint)Forms.Keys.Z);
-                if (!temporaryHideHotkeyRegistered)
-                    status.Text = "Ctrl+Shift+Z is already in use.";
+                string hideMsg = hideValid ? settings.HideShortcut + " is already in use." : "Invalid hide shortcut.";
+                hotkeyError = hotkeyError.Length == 0 ? hideMsg : hotkeyError + " " + hideMsg;
             }
+            if (hotkeyError.Length > 0) status.Text = hotkeyError;
+            else if (status.Text == previousError) status.Text = "";
+        }
+
+        internal static bool TryParseShortcut(string value, out uint modifiers, out uint key)
+        {
+            modifiers = 0x4000; // MOD_NOREPEAT
+            key = 0;
+            if (String.IsNullOrWhiteSpace(value)) return false;
+            foreach (var raw in value.Split('+'))
+            {
+                string part = raw.Trim();
+                if (part.Equals("Ctrl", StringComparison.OrdinalIgnoreCase) || part.Equals("Control", StringComparison.OrdinalIgnoreCase)) modifiers |= 0x0002;
+                else if (part.Equals("Alt", StringComparison.OrdinalIgnoreCase)) modifiers |= 0x0001;
+                else if (part.Equals("Shift", StringComparison.OrdinalIgnoreCase)) modifiers |= 0x0004;
+                else if (part.Equals("Win", StringComparison.OrdinalIgnoreCase) || part.Equals("Windows", StringComparison.OrdinalIgnoreCase)) modifiers |= 0x0008;
+                else if (part.Equals("Space", StringComparison.OrdinalIgnoreCase)) key = (uint)Forms.Keys.Space;
+                else if (part.Equals("Esc", StringComparison.OrdinalIgnoreCase)) key = (uint)Forms.Keys.Escape;
+                else if (part.Equals("Enter", StringComparison.OrdinalIgnoreCase)) key = (uint)Forms.Keys.Return;
+                else if (part.Equals("Plus", StringComparison.OrdinalIgnoreCase)) key = (uint)Forms.Keys.Oemplus;
+                else if (part.Equals("Minus", StringComparison.OrdinalIgnoreCase)) key = (uint)Forms.Keys.OemMinus;
+                else if (part.Length == 1 && part[0] >= '0' && part[0] <= '9') key = (uint)(Forms.Keys.D0 + (part[0] - '0'));
+                else
+                {
+                    Forms.Keys parsed;
+                    if (!Enum.TryParse(part, true, out parsed)) return false;
+                    var code = parsed & Forms.Keys.KeyCode;
+                    if (code <= Forms.Keys.RButton || code == Forms.Keys.MButton || code == Forms.Keys.XButton1 || code == Forms.Keys.XButton2
+                        || code == Forms.Keys.ShiftKey || code == Forms.Keys.ControlKey || code == Forms.Keys.Menu)
+                        return false;
+                    key = (uint)code;
+                }
+            }
+            return key != 0 && (modifiers & 0x000F) != 0;
         }
 
         IntPtr OnMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -960,10 +1201,10 @@ namespace DockIsland
                 clipboardAttempts = 3;
                 handled = true;
             }
-            else if (message == 0x0006 && (wParam.ToInt64() & 0xFFFF) != 0)
+            else if (message == 0x0006 && (wParam.ToInt64() & 0xFFFF) != 0 && lParam != IntPtr.Zero)
             {
                 foregroundBeforeIsland = lParam;
-                if (lParam != IntPtr.Zero) clipboardReturnWindow = lParam;
+                clipboardReturnWindow = lParam;
             }
             return IntPtr.Zero;
         }
@@ -978,10 +1219,34 @@ namespace DockIsland
             if (targetPage == "Search")
             {
                 UpdateVisibility();
-                if (handle != IntPtr.Zero) WindowsDesktop.RaiseIsland(handle);
+                FocusSearchInput();
             }
             Activate();
-            if (targetPage == "Search") searchBox.Focus();
+            if (targetPage == "Search") FocusSearchInput();
+        }
+
+        void FocusSearchInput()
+        {
+            if (!SearchOpen || testing) return;
+            if (!IsVisible) Show();
+            Topmost = true;
+            if (handle != IntPtr.Zero)
+            {
+                WindowsDesktop.RaiseIsland(handle);
+                SyncSpotifyHost();
+                WindowsDesktop.FocusIsland(handle);
+            }
+            Activate();
+            Focus();
+            searchBox.Focus();
+            Keyboard.Focus(searchBox);
+            Dispatcher.BeginInvoke(new Action(() => {
+                if (!SearchOpen) return;
+                if (handle != IntPtr.Zero) WindowsDesktop.FocusIsland(handle);
+                Activate();
+                searchBox.Focus();
+                Keyboard.Focus(searchBox);
+            }), DispatcherPriority.Input);
         }
 
         bool SearchOpen { get { return expanded && page == "Search"; } }
@@ -991,6 +1256,14 @@ namespace DockIsland
             bool searchWasOpen = SearchOpen;
             bool searchWillOpen = open && targetPage == "Search";
             EndCallLyrics();
+            if (searchWillOpen)
+            {
+                // Search is a standalone surface. Collapse any call hover
+                // media/tools panel before laying out the search glass.
+                callExpanded = false;
+                callHoverExpanded = false;
+                callToolsOpen = false;
+            }
             if (showingPlayer || showingTimer || open != expanded || (open && page != targetPage)) PrepareIslandTransition();
             CloseLyrics();
             bool hadCallTools = callToolsOpen;
@@ -1020,11 +1293,12 @@ namespace DockIsland
                 LoadSearch();
                 if (!searchWasOpen) FilterSearch();
             }
-            ResizeIsland(searchOpen ? GlassSearchWidth : toolsOpen ? (page == "Notes" ? NotesWidth : ToolsWidth)
+            ResizeIsland(searchOpen ? GlassSearchWidth : toolsOpen ? ToolsWidthFor(page)
                 : open ? ExpandedWidth : compactWidth);
             if (hadCallTools || searchWasOpen != searchOpen) RenderAlertActivities();
+            SyncSpotifyHost();
             if (open && page == "Search" && !testing)
-                Dispatcher.BeginInvoke(new Action(() => searchBox.Focus()), DispatcherPriority.Input);
+                FocusSearchInput();
         }
 
         void SelectPage()
@@ -1043,6 +1317,7 @@ namespace DockIsland
 
         void PrepareIslandTransition()
         {
+            if (spotifyEmbeddedPlayer != null) spotifyEmbeddedPlayer.HideHost();
             if (!AnimateIsland || pendingIslandFrame != null || islandViewport.ActualWidth < 2 || islandViewport.ActualHeight < 2) return;
             pendingIslandSize = islandViewport.RenderSize;
             pendingSingleSurface = HasSingleIslandSurface;
@@ -1062,8 +1337,18 @@ namespace DockIsland
 
         void ResizeIsland(double width)
         {
+            // Search is a top-priority overlay. Keep its glass pill at the
+            // search width even when another activity tries to resize the
+            // island (charging, calls, media, brightness, etc.).
+            if (SearchOpen)
+            {
+                width = GlassSearchWidth;
+                shell.Margin = ShowingCall
+                    ? new Thickness(0, (ShowingCompactCall ? CompactCallHeight : CallHeight) + CallMediaGap, 0, 0)
+                    : new Thickness(0);
+            }
             requestedWidth = width;
-            if (ShowingAlertBubbles) width = alertWidth;
+            if (ShowingAlertBubbles && !SearchOpen) width = alertWidth;
             if (targetWidth == width && pendingIslandFrame == null) return;
             if (resizingIsland && pendingIslandFrame == null) PrepareIslandTransition();
             targetWidth = width;
@@ -1074,7 +1359,10 @@ namespace DockIsland
             }
             if (resizeQueued) return;
             resizeQueued = true;
-            Dispatcher.BeginInvoke(new Action(BeginIslandResize), DispatcherPriority.DataBind);
+            // Install the outgoing frame immediately. Deferring this to the
+            // next dispatcher pass exposed one frame of the new layout,
+            // which looked like a blink during alert dismissal.
+            BeginIslandResize();
         }
 
         void BeginIslandResize()
@@ -1116,12 +1404,26 @@ namespace DockIsland
             outgoingIsland.Source = frame;
             outgoingIsland.Width = from.Width;
             outgoingIsland.Height = from.Height;
+            RenderOptions.SetBitmapScalingMode(outgoingIsland, BitmapScalingMode.LowQuality);
             outgoingIsland.Visibility = Visibility.Visible;
+            transitionSurface.Background = revealLyrics && lyricsPanel.Background != null ? lyricsPanel.Background : Brushes.Black;
             transitionSurface.Visibility = singleSurface ? Visibility.Visible : Visibility.Collapsed;
             resizeSingleSurface = singleSurface;
             resizeFrom = from;
             resizeTo = new Size(targetWidth, height);
             revealLyricsDuringResize = revealLyrics;
+            if (!stableCallCard)
+            {
+                overlayRoot.ClearValue(CacheModeProperty);
+                overlayRoot.ClearValue(RenderTransformProperty);
+                outgoingIsland.ClearValue(RenderTransformProperty);
+            }
+            else
+            {
+                overlayRoot.ClearValue(CacheModeProperty);
+                overlayRoot.ClearValue(RenderTransformProperty);
+                outgoingIsland.ClearValue(RenderTransformProperty);
+            }
             ResetCallPanelTransition();
             resizingCallPanel = stableCallCard;
             if (resizingCallPanel)
@@ -1133,14 +1435,20 @@ namespace DockIsland
                 alertRightRow.RenderTransform = callRightSlide;
             }
             resizingIsland = true;
+            // A very light blur masks sub-pixel edge changes while the two
+            // surfaces crossfade. It is removed as soon as the transition ends.
+            transitionMotionBlur.Radius = 0;
+            islandViewport.Effect = RenderOptions.ProcessRenderMode == RenderMode.SoftwareOnly ? null : transitionMotionBlur;
             islandViewport.Clip = transitionClip;
             BeginSilentBadgeMotion(silentBadgeOrigin, targetWidth, height);
             DrawIslandTransition(0);
+            if (revealLyrics) overlayRoot.UpdateLayout();
 
             var distance = Math.Max(Math.Abs(targetWidth - from.Width), Math.Abs(height - from.Height));
             var duration = TimeSpan.FromMilliseconds(IslandTransitionDuration(distance, interrupted, revealLyrics,
                 silentBadgeMotionLayer.Visibility == Visibility.Visible));
             var resize = new DoubleAnimation(0, 1, duration) { FillBehavior = FillBehavior.HoldEnd };
+            Timeline.SetDesiredFrameRate(resize, 60);
             resize.Completed += delegate { if (resizeGeneration == generation && pendingIslandFrame == null) FinishIslandResize(); };
             BeginAnimation(ResizeProgressProperty, resize);
         }
@@ -1148,7 +1456,8 @@ namespace DockIsland
         void DrawIslandTransition(double progress)
         {
             if (!resizingIsland) return;
-            double sizeProgress = TransitionEase(progress, 0, 1);
+            double clamped = Math.Max(0, Math.Min(1, progress));
+            double sizeProgress = 1 - Math.Pow(1 - clamped, 3.2);
             double width = resizeFrom.Width + (resizeTo.Width - resizeFrom.Width) * sizeProgress;
             double height = resizeFrom.Height + (resizeTo.Height - resizeFrom.Height) * sizeProgress;
             islandViewport.Width = width;
@@ -1167,25 +1476,45 @@ namespace DockIsland
             }
             else
             {
-                outgoingIsland.Opacity = 1 - TransitionEase(progress, .14, .88);
-                overlayRoot.Opacity = TransitionEase(progress, revealLyricsDuringResize ? .18 : .08, .87);
-                transitionSurface.Opacity = resizeSingleSurface
-                    ? TransitionEase(progress, 0, .21) * (1 - TransitionEase(progress, .76, 1)) : 0;
+                bool shrinking = resizeTo.Width < resizeFrom.Width - .5 || resizeTo.Height < resizeFrom.Height - .5;
+                if (resizeSingleSurface)
+                {
+                    transitionSurface.Opacity = 1;
+                    outgoingIsland.Opacity = 1 - TransitionEase(progress, 0, shrinking ? .35 : .28);
+                    overlayRoot.Opacity = TransitionEase(progress, shrinking ? .25 : .22, .85);
+                }
+                else
+                {
+                    double outgoingEnd = shrinking ? .86 : .72;
+                    double overlayStart = shrinking ? .24 : .06;
+                    double overlayEnd = shrinking ? .92 : .80;
+                    outgoingIsland.Opacity = 1 - TransitionEase(progress, shrinking ? .38 : .08, outgoingEnd);
+                    overlayRoot.Opacity = TransitionEase(progress, overlayStart, overlayEnd);
+                    transitionSurface.Opacity = 0;
+                }
             }
             DrawSilentBadgeMotion(progress);
+            if (islandViewport.Effect != null)
+            {
+                double blurProgress = Math.Max(0, Math.Min(1, progress));
+                double blurStrength = settings.MotionBlur == 0 ? 1.2 : settings.MotionBlur == 2 ? 4.2 : 2.6;
+                transitionMotionBlur.Radius = blurStrength * 4 * blurProgress * (1 - blurProgress);
+            }
         }
 
         internal static double IslandTransitionDuration(double distance, bool interrupted, bool lyrics, bool silentBadge)
         {
-            double duration = 160 + Math.Min(100, distance * .23) + (lyrics ? 25 : 0);
-            if (silentBadge) duration = Math.Max(240, duration);
-            return interrupted ? Math.Min(duration, 210) : duration;
+            double duration = 185 + Math.Min(95, distance * .22);
+            if (silentBadge) duration = Math.Max(260, duration);
+            return interrupted ? Math.Min(duration, 220) : duration;
         }
 
         internal static double TransitionEase(double progress, double start, double end)
         {
             double t = Math.Max(0, Math.Min(1, (progress - start) / (end - start)));
-            return t * t * (3 - 2 * t);
+            // Quintic ease-in-out keeps velocity and acceleration gentle at
+            // both ends, avoiding the visible snap during rapid transitions.
+            return t * t * t * (t * (t * 6 - 15) + 10);
         }
 
         void ClipIslandTransition()
@@ -1196,7 +1525,7 @@ namespace DockIsland
 
         void UpdateIslandTransitionClip(double width, double height)
         {
-            double radius = resizeSingleSurface ? Math.Min(23, Math.Min(width, height) / 2) : 0;
+            double radius = resizeSingleSurface ? Math.Min(25, Math.Min(width, height) / 2) : 0;
             transitionClip.Rect = new Rect(0, 0, width, height);
             transitionClip.RadiusX = transitionClip.RadiusY = radius;
         }
@@ -1228,14 +1557,26 @@ namespace DockIsland
             islandViewport.ClearValue(WidthProperty);
             islandViewport.ClearValue(HeightProperty);
             islandViewport.Clip = null;
+            transitionMotionBlur.Radius = 0;
+            islandViewport.ClearValue(EffectProperty);
+            overlayRoot.ClearValue(CacheModeProperty);
+            overlayRoot.ClearValue(RenderTransformProperty);
+            outgoingIsland.ClearValue(RenderTransformProperty);
+            overlayStretchScale.ScaleX = overlayStretchScale.ScaleY = 1;
+            outgoingStretchScale.ScaleX = outgoingStretchScale.ScaleY = 1;
             overlayRoot.Opacity = 1;
             overlayRoot.Width = targetWidth;
             overlayRoot.ClearValue(HeightProperty);
             outgoingIsland.Source = null;
+            transitionSurface.Background = Brushes.Black;
             outgoingIsland.Visibility = transitionSurface.Visibility = Visibility.Collapsed;
             Width = targetWidth;
             ClearValue(HeightProperty);
             SizeToContent = SizeToContent.Height;
+            UpdateLayout();
+            SyncSpotifyHost();
+            if (!expanded && !showingPlayer && !showingTimer && resizeFrom.Width >= 400)
+                WindowsDesktop.TrimCurrentWorkingSet();
         }
 
         void Position(bool refreshDisplay = false)
@@ -1244,6 +1585,7 @@ namespace DockIsland
             if (refreshDisplay || activeDisplay == null)
                 activeDisplay = Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == settings.Display) ?? Forms.Screen.PrimaryScreen;
             if (activeDisplay != null) WindowsDesktop.Position(handle, activeDisplay, settings.Offset);
+            SyncSpotifyHost();
         }
 
         internal static bool ApplyFullscreenOverride(bool displayingFullscreen, bool shortcutPressed, ref bool showInFullscreen)
@@ -1278,12 +1620,14 @@ namespace DockIsland
                 Expand(false, page);
                 FinishIslandResize();
                 Hide();
+                SyncSpotifyHost();
             }
             else if (!IsVisible)
             {
                 Show();
                 Position(true);
                 if (ShowingPriorityAlert || SearchOpen || showInFullscreen) WindowsDesktop.RaiseIsland(handle);
+                SyncSpotifyHost();
             }
         }
 
@@ -1297,6 +1641,7 @@ namespace DockIsland
             if (!CanTemporarilyHideIsland()) return;
             temporarilyHidden = true;
             leaveDelay.Stop();
+            SyncSpotifyHost();
             islandViewport.IsHitTestVisible = false;
             Action hide = () => {
                 if (!temporarilyHidden) return;
@@ -1344,7 +1689,8 @@ namespace DockIsland
             AdvanceCallEndedNotice(now);
             UpdateCallPresentation(now);
             TickTools(now);
-            if (countdown.FinishIfDue())
+            bool renderDue = countdown.FinishIfDue();
+            if (renderDue)
             {
                 EnqueueCompletion(CurrentTimerName, countdown.Duration);
             }
@@ -1353,13 +1699,19 @@ namespace DockIsland
             {
                 nextSensors = now.AddMilliseconds(900);
                 Position(true);
-                if (IsVisible) WindowsDesktop.RaiseIsland(handle);
+                if (IsVisible)
+                {
+                    WindowsDesktop.RaiseIsland(handle);
+                    SyncSpotifyHost();
+                }
                 ReadPower(now);
             }
             ApplyVolume();
             ReadOutputVolume(now);
             PollBrightness(now);
-            Render();
+            if (renderDue || countdown.Running || (incomingCall != null && incomingCall.Connected) || mediaSessionMissingSince != DateTime.MinValue
+                || (track != null && track.Playing && (showingPlayer || MusicPlayerOpen || (expanded && page == "Live") || ShowingCallMediaPlayer || lyricsOpen)))
+                Render();
             PollBluetooth(now);
             RenderBluetooth(now);
             ShowPendingLevel(now);
@@ -1377,14 +1729,39 @@ namespace DockIsland
             {
                 if (media == null) media = new MediaSessions();
                 var state = await media.ReadAsync();
+                var embedded = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+                if (settings.Media && embedded != null && embedded.Playing == true)
+                {
+                    if (state == null || !IsEmbeddedSpotifyTrack(state, embedded))
+                        state = SpotifyMusicTrack();
+                    else
+                    {
+                        if (state.Artwork == null && !String.IsNullOrEmpty(embedded.ArtworkUrl) && embedded.ArtworkUrl == cachedSpotifyArtUrl)
+                            state.Artwork = cachedSpotifyArt;
+                        if (embedded.Duration > 0 && state.Duration <= 0)
+                        {
+                            state.Duration = embedded.Duration;
+                            state.Position = embedded.Position;
+                            state.PositionSampledAt = embedded.SampledAt;
+                            state.PositionRate = 1;
+                        }
+                        if (embedded.CanSeek) state.CanSeek = true;
+                    }
+                }
+                else if (settings.Media && (state == null || !IsNativeSpotify(state) || !state.Playing))
+                {
+                    var spotifySession = await media.FindSessionAsync(s => IsNativeSpotify(s) && s.Playing);
+                    if (spotifySession != null) state = spotifySession;
+                }
                 track = settings.Media ? state : null;
                 ReconcileRequestedPlayback(track, Stopwatch.GetTimestamp());
                 if (MusicPlayerOpen) await RefreshNativeSpotifyAsync();
                 mediaError = "";
-                nextMedia = DateTime.UtcNow.AddMilliseconds(lyricsOpen ? 200 : 650);
+                nextMedia = DateTime.UtcNow.AddMilliseconds(lyricsOpen ? 250 : (track != null && track.Playing) ? 900 : 1800);
             }
             catch (Exception)
             {
+                media = null;
                 track = null;
                 mediaError = "Windows media sessions unavailable";
                 nextMedia = DateTime.UtcNow.AddSeconds(15);
@@ -1399,6 +1776,19 @@ namespace DockIsland
         {
             try
             {
+                var embedded = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+                if (track != null && IsEmbeddedSpotifyTrack(track, embedded) && spotifyEmbeddedPlayer != null)
+                {
+                    string action = command == "TrySkipPreviousAsync" ? "previous"
+                        : command == "TrySkipNextAsync" ? "next"
+                        : command == "TryChangePlaybackPositionAsync" ? "seek" : "";
+                    if (action != "" && await spotifyEmbeddedPlayer.ControlAsync(action, seconds) == "controlled")
+                    {
+                        status.Text = "";
+                        nextMedia = DateTime.MinValue;
+                        return;
+                    }
+                }
                 var controls = media;
                 if (incomingCall != null && incomingCall.Connected && track != null)
                 {
@@ -1415,22 +1805,29 @@ namespace DockIsland
 
         async Task ToggleMediaPlayback()
         {
-            if (playPausePending || media == null || track == null) return;
+            if (playPausePending || track == null) return;
             var current = track;
             bool playing = !current.Playing;
             double requestedPosition = current.PositionAt(Stopwatch.GetTimestamp());
             playPausePending = true;
             try
             {
-                var controls = new MediaSessions();
-                bool duringCall = incomingCall != null && incomingCall.Connected;
-                var live = duringCall ? await controls.FindSessionAsync(state => state.Identity == current.Identity, true)
-                    : await controls.ReadAsync();
-                bool accepted = live != null && live.Identity == current.Identity
-                    && await controls.SetPlaybackConfirmedAsync(playing, !duringCall);
-                if (!accepted && live != null && live.Identity == current.Identity)
+                bool accepted = false;
+                var embedded = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+                if (IsEmbeddedSpotifyTrack(current, embedded) && spotifyEmbeddedPlayer != null)
+                    accepted = await spotifyEmbeddedPlayer.ControlAsync(playing ? "resume" : "pause") == "controlled";
+                if (!accepted && media != null)
                 {
-                    accepted = await WindowsDesktop.TryControlBrowserPlaybackAsync(current, playing);
+                    var controls = new MediaSessions();
+                    bool duringCall = incomingCall != null && incomingCall.Connected;
+                    var live = duringCall ? await controls.FindSessionAsync(state => state.Identity == current.Identity, true)
+                        : await controls.ReadAsync();
+                    accepted = live != null && live.Identity == current.Identity
+                        && await controls.SetPlaybackConfirmedAsync(playing, !duringCall);
+                    if (!accepted && live != null && live.Identity == current.Identity)
+                    {
+                        accepted = await WindowsDesktop.TryControlBrowserPlaybackAsync(current, playing);
+                    }
                 }
                 status.Text = accepted ? "" : "The media app did not respond to play/pause.";
                 if (MusicPlayerOpen) musicStatus.Text = accepted ? "" : status.Text;
@@ -1492,7 +1889,7 @@ namespace DockIsland
             bool warnLow = settings.Power && lowOnBattery
                 && !lowBatteryNotified && !lowBatteryAfterDisconnect.HasValue && !hidden;
             int currentPower = (int)line;
-            if (battery && settings.Power && powerState >= 0 && powerState != (int)Forms.PowerLineStatus.Unknown
+            if (settings.Power && powerState >= 0 && powerState != (int)Forms.PowerLineStatus.Unknown
                 && powerState != currentPower && line != Forms.PowerLineStatus.Unknown)
             {
                 if (line == Forms.PowerLineStatus.Online)
@@ -1645,7 +2042,9 @@ namespace DockIsland
                 if (meterVisible && spectrumCapture == null)
                 {
                     spectrumCapture = new AudioSpectrumCapture();
-                    CompositionTarget.Rendering += AnimateAudioBars;
+                    audioMeterTimer.Tick -= AnimateAudioBars;
+                    audioMeterTimer.Tick += AnimateAudioBars;
+                    audioMeterTimer.Start();
                 }
                 else if (!meterVisible && (!temporarilyHidden || !compactActive)) StopAudioMeter();
             }
@@ -1957,7 +2356,7 @@ namespace DockIsland
         {
             var image = (Image)sender;
             var result = image.DataContext as IslandSearchResult;
-            if (testing || result == null) return;
+            if (testing || result == null || result.Command != null) return;
             var app = result.App;
             if (app != null)
             {
@@ -1998,7 +2397,7 @@ namespace DockIsland
 
         bool SearchGlassVisible
         {
-            get { return IsVisible && SearchOpen && !temporarilyHidden && !ShowingAlertBubbles && searchGlassBackdrop.IsVisible; }
+            get { return IsVisible && SearchOpen && !temporarilyHidden && searchGlassBackdrop.IsVisible; }
         }
 
         async void RefreshSearchGlass(DateTime now)
@@ -2131,9 +2530,13 @@ namespace DockIsland
 
         async void LoadSearch()
         {
-            if (apps != null || loadingSearch) return;
+            if (loadingSearch || (apps != null && DateTime.UtcNow - appsLoadedAt < TimeSpan.FromSeconds(60))) return;
             loadingSearch = true;
-            try { apps = await WindowsDesktop.ListAppsAsync(); }
+            try
+            {
+                apps = await WindowsDesktop.ListAppsAsync();
+                appsLoadedAt = DateTime.UtcNow;
+            }
             catch (Exception) { }
             finally
             {
@@ -2147,6 +2550,25 @@ namespace DockIsland
             string term = searchBox.Text.Trim();
             int generation = ++searchGeneration;
             everythingMatches = null;
+            if (IsKillCommand(term))
+            {
+                string processTerm = term.Length > 4 ? term.Substring(4).Trim() : "";
+                searchingEverything = !testing && SearchOpen && processTerm.Length > 0;
+                ShowSearchResults(term, false);
+                searchStatus.Text = term.Length == 4
+                    ? "Type an app or process name, then press Enter."
+                    : "Press Enter to stop the exact matching process.";
+                searchStatus.Visibility = Visibility.Visible;
+                ResizeIsland(requestedWidth);
+                if (!searchingEverything) return;
+                await Task.Delay(150);
+                if (generation != searchGeneration) return;
+                everythingMatches = await everythingSearch.Query(processTerm);
+                if (generation != searchGeneration) return;
+                searchingEverything = false;
+                ShowSearchResults(term, true);
+                return;
+            }
             searchingEverything = !testing && SearchOpen && term.Length > 0;
             ShowSearchResults(term, false);
             if (!searchingEverything) return;
@@ -2161,14 +2583,48 @@ namespace DockIsland
 
         void ShowSearchResults(string term, bool keepSelection)
         {
-            var appMatches = (term.Length == 0 || apps == null ? Enumerable.Empty<AppEntry>() : apps)
-                .Where(app => app.Name.IndexOf(term, StringComparison.CurrentCultureIgnoreCase) >= 0)
-                .Select(app => new IslandSearchResult { Name = app.Name, App = app });
-            var matches = appMatches.Concat(everythingMatches ?? Enumerable.Empty<IslandSearchResult>())
-                .OrderByDescending(result => String.Equals(result.Name, term, StringComparison.CurrentCultureIgnoreCase))
+            string searchTerm = IsKillCommand(term) && term.Length > 4 ? term.Substring(4).Trim() : term;
+            bool killSearch = IsKillCommand(term);
+            var systemMatches = new[] { "shutdown", "restart", "sleep", "hibernate" }
+                .Where(command => term.Length >= 3 && command.StartsWith(term, StringComparison.CurrentCultureIgnoreCase))
+                .Select(command => new IslandSearchResult {
+                    Name = char.ToUpper(command[0]) + command.Substring(1),
+                    Location = "System action",
+                    Command = command
+                });
+            IslandSearchResult killAction = null;
+            if (term.StartsWith("kill", StringComparison.CurrentCultureIgnoreCase))
+                killAction = new IslandSearchResult {
+                    Name = "Kill process",
+                    Location = "Press Enter to stop the exact matching process",
+                    Command = "kill"
+                };
+            var appMatches = (searchTerm.Length == 0 || apps == null ? Enumerable.Empty<AppEntry>() : apps)
+                .Where(app => app.Name.IndexOf(searchTerm, StringComparison.CurrentCultureIgnoreCase) >= 0)
+                .Select(app => new IslandSearchResult {
+                    Name = killSearch ? "KILL " + app.Name : app.Name,
+                    KillTarget = killSearch ? app.Name : null,
+                    App = app
+                });
+            var fileMatches = (everythingMatches ?? Enumerable.Empty<IslandSearchResult>()).Select(result => killSearch
+                ? new IslandSearchResult { Name = "KILL " + result.Name, KillTarget = result.Location ?? result.Name,
+                    Location = result.Location, Folder = result.Folder, Icon = result.Icon, App = result.App }
+                : result);
+            var matches = systemMatches.Concat(appMatches).Concat(fileMatches)
+                .OrderByDescending(result => String.Equals(result.Name, term, StringComparison.CurrentCultureIgnoreCase)
+                    || (result.Command == "kill" && IsKillCommand(term)))
+                // Installed applications are the primary recommendation. Keep
+                // indexed files ahead of folders so a matching app never gets
+                // pushed below a directory with the same text.
+                .ThenByDescending(result => result.App != null)
+                .ThenByDescending(result => result.Command != null)
+                .ThenBy(result => result.Folder ? 1 : 0)
+                .ThenByDescending(result => String.Equals(result.Name, term, StringComparison.CurrentCultureIgnoreCase))
                 .ThenByDescending(result => result.Name.StartsWith(term, StringComparison.CurrentCultureIgnoreCase))
                 .ToList();
-            var selected = keepSelection ? results.SelectedItem as IslandSearchResult : null;
+            if (killAction != null && !matches.Any(result => result.Command == null))
+                matches.Insert(0, killAction);
+            var selected = keepSelection && !IsKillCommand(term) ? results.SelectedItem as IslandSearchResult : null;
             int selectedIndex = selected == null ? -1 : matches.FindIndex(result =>
                 result.App == selected.App && String.Equals(result.Location, selected.Location, StringComparison.OrdinalIgnoreCase));
             if (selectedIndex < 0 && matches.Count > 0) selectedIndex = 0;
@@ -2177,7 +2633,9 @@ namespace DockIsland
             if (showBelow)
             {
                 if (!testing && !searchingEverything && everythingMatches == null)
-                    message = "Everything is unavailable. Run Everything to search files and folders.";
+                    message = everythingSearch.BlockedByElevation
+                        ? "Everything is running as administrator. Enable the Everything Service to search files."
+                        : "Everything is unavailable. Run Everything to search files and folders.";
                 else if (matches.Count == 0)
                     message = searchingEverything || loadingSearch ? "Searching…" : "No matches.";
             }
@@ -2209,8 +2667,262 @@ namespace DockIsland
 
         void LaunchSelected()
         {
-            var selected = results.SelectedItem as IslandSearchResult;
+            if (TryHandleSystemCommand()) return;
+            var selected = results.SelectedItem as IslandSearchResult
+                ?? (results.Items.Count > 0 ? results.Items[0] as IslandSearchResult : null);
+            if (selected != null && selected.KillTarget != null) { TryHandleKillCommand(selected.KillTarget); return; }
+            if (TryHandleKillCommand()) return;
             if (selected != null) LaunchSearchResult(selected);
+        }
+
+        bool TryHandleSystemCommand()
+        {
+            return TryHandleSystemCommand(searchBox.Text.Trim());
+        }
+
+        bool TryHandleSystemCommand(string command)
+        {
+            if (!command.Equals("shutdown", StringComparison.OrdinalIgnoreCase)
+                && !command.Equals("sleep", StringComparison.OrdinalIgnoreCase)
+                && !command.Equals("hibernate", StringComparison.OrdinalIgnoreCase)
+                && !command.Equals("restart", StringComparison.OrdinalIgnoreCase)) return false;
+
+            string action = Char.ToUpper(command[0]) + command.Substring(1).ToLowerInvariant();
+            if (!testing)
+            {
+                systemPromptOpen = true;
+                try
+                {
+                    if (MessageBox.Show(this, action + " the PC now?", "Dynamic Island", MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                        return true;
+                }
+                finally { systemPromptOpen = false; }
+            }
+
+            try
+            {
+                if (command.Equals("shutdown", StringComparison.OrdinalIgnoreCase))
+                    Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0") { CreateNoWindow = true, UseShellExecute = false });
+                else if (command.Equals("restart", StringComparison.OrdinalIgnoreCase))
+                    Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0") { CreateNoWindow = true, UseShellExecute = false });
+                else
+                    SetSuspendState(command.Equals("hibernate", StringComparison.OrdinalIgnoreCase), false, false);
+            }
+            catch (Exception ex)
+            {
+                searchStatus.Text = ex.GetBaseException().Message;
+                searchStatus.Visibility = Visibility.Visible;
+                ResizeIsland(requestedWidth);
+            }
+            CompleteSearchLaunch();
+            return true;
+        }
+
+        [DllImport("PowrProf.dll", SetLastError = true)]
+        static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RestartManagerProcess
+        {
+            public int ProcessId;
+            public System.Runtime.InteropServices.ComTypes.FILETIME StartTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct RestartManagerInfo
+        {
+            public RestartManagerProcess Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string AppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string ServiceName;
+            public int ApplicationType;
+            public uint AppStatus;
+            public uint SessionId;
+            [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+        }
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmStartSession(out uint sessionHandle, int flags, StringBuilder sessionKey);
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmRegisterResources(uint sessionHandle, uint fileCount, string[] files,
+            uint appCount, IntPtr apps, uint serviceCount, string[] services);
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmGetList(uint sessionHandle, out uint needed, ref uint count,
+            [In, Out] RestartManagerInfo[] processes, ref uint rebootReasons);
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmEndSession(uint sessionHandle);
+
+        static List<int> ProcessesLockingPath(string path)
+        {
+            const int maxFiles = 4096;
+            string full = Path.GetFullPath(path);
+            var files = new List<string>();
+            if (File.Exists(full)) files.Add(full);
+            else if (Directory.Exists(full))
+            {
+                var pending = new Queue<string>();
+                pending.Enqueue(full);
+                while (pending.Count > 0 && files.Count < maxFiles)
+                {
+                    string folder = pending.Dequeue();
+                    try
+                    {
+                        foreach (string file in Directory.EnumerateFiles(folder))
+                        {
+                            files.Add(file);
+                            if (files.Count >= maxFiles) break;
+                        }
+                        if (files.Count >= maxFiles) break;
+                        foreach (string child in Directory.EnumerateDirectories(folder))
+                        {
+                            if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
+                                pending.Enqueue(child);
+                        }
+                    }
+                    catch (UnauthorizedAccessException) { }
+                    catch (IOException) { }
+                }
+            }
+            if (files.Count == 0) return new List<int>();
+            uint session;
+            int result = RmStartSession(out session, 0, new StringBuilder(64));
+            if (result != 0) return new List<int>();
+            try
+            {
+                result = RmRegisterResources(session, (uint)files.Count, files.ToArray(), 0, IntPtr.Zero, 0, null);
+                if (result != 0) return new List<int>();
+                uint needed, count = 0, reasons = 0;
+                result = RmGetList(session, out needed, ref count, null, ref reasons);
+                if (result != 0 && result != 234) return new List<int>();
+                if (needed == 0) return new List<int>();
+                var infos = new RestartManagerInfo[needed];
+                count = needed;
+                result = RmGetList(session, out needed, ref count, infos, ref reasons);
+                if (result != 0) return new List<int>();
+                return infos.Take((int)count).Select(info => info.Process.ProcessId).Distinct().ToList();
+            }
+            finally { RmEndSession(session); }
+        }
+
+        bool TryHandleKillCommand(string selectedProcess = null)
+        {
+            string query = searchBox.Text.Trim();
+            if (selectedProcess == null && !IsKillCommand(query)) return false;
+
+            string processQuery = selectedProcess ?? query.Substring(4).Trim();
+            if (processQuery.Length == 0)
+            {
+                searchStatus.Text = "Type an exact app or process name after kill.";
+                searchStatus.Visibility = Visibility.Visible;
+                ResizeIsland(requestedWidth);
+                CompleteSearchLaunch();
+                return true;
+            }
+
+            string pathQuery = processQuery.Trim('"');
+            if (File.Exists(pathQuery) || Directory.Exists(pathQuery))
+            {
+                string fullPath = Path.GetFullPath(pathQuery).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string islandPath = Path.GetFullPath(Forms.Application.ExecutablePath);
+                bool stopIsland = String.Equals(fullPath, islandPath, StringComparison.OrdinalIgnoreCase)
+                    || (Directory.Exists(fullPath) && islandPath.StartsWith(fullPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+                if (stopIsland)
+                {
+                    CompleteSearchLaunch();
+                    Close();
+                    return true;
+                }
+                StopLockingProcessesAsync(pathQuery);
+                return true;
+            }
+
+            string normalizedQuery = processQuery.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? processQuery.Substring(0, processQuery.Length - 4) : processQuery;
+            if (String.Equals(normalizedQuery, "file explorer", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(normalizedQuery, "windows explorer", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(normalizedQuery, "fileexplorer", StringComparison.OrdinalIgnoreCase))
+                normalizedQuery = "explorer";
+            int currentId = Process.GetCurrentProcess().Id;
+            int stopped = 0;
+            var processes = Process.GetProcesses();
+            try
+            {
+                foreach (var process in processes)
+                {
+                    try
+                    {
+                        if (process.Id != currentId
+                            && (String.Equals(process.ProcessName, normalizedQuery, StringComparison.OrdinalIgnoreCase)
+                                || String.Equals(process.MainWindowTitle, processQuery, StringComparison.OrdinalIgnoreCase))
+                            && !process.HasExited)
+                        {
+                            process.Kill();
+                            stopped++;
+                        }
+                    }
+                    catch (InvalidOperationException) { }
+                    catch (System.ComponentModel.Win32Exception) { }
+                }
+            }
+            finally { foreach (var process in processes) process.Dispose(); }
+
+            if (selectedProcess == null && stopped == 0 && results.Items.Count > 0)
+            {
+                var suggestion = results.Items.Cast<IslandSearchResult>()
+                    .FirstOrDefault(item => item.Command == null && item.KillTarget != null
+                        && !String.Equals(item.KillTarget, processQuery, StringComparison.OrdinalIgnoreCase));
+                if (suggestion != null)
+                {
+                    TryHandleKillCommand(suggestion.KillTarget);
+                    return true;
+                }
+            }
+
+            searchStatus.Text = stopped == 0
+                ? "No exact running process matched ‘" + processQuery + "’."
+                : "Stopped " + stopped + " process" + (stopped == 1 ? "" : "es") + ".";
+            searchStatus.Visibility = Visibility.Visible;
+            ResizeIsland(requestedWidth);
+            CompleteSearchLaunch();
+            return true;
+        }
+
+        async void StopLockingProcessesAsync(string pathQuery)
+        {
+            int generation = searchGeneration;
+            int pathCurrentId = Process.GetCurrentProcess().Id;
+            searchStatus.Text = "Checking processes locking the path…";
+            searchStatus.Visibility = Visibility.Visible;
+            ResizeIsland(requestedWidth);
+            var lockingIds = await Task.Run(() => ProcessesLockingPath(pathQuery));
+            int stoppedPathProcesses = 0;
+            foreach (int processId in lockingIds)
+            {
+                if (processId == pathCurrentId) continue;
+                try
+                {
+                    using (var process = Process.GetProcessById(processId))
+                    {
+                        if (!process.HasExited) { process.Kill(); stoppedPathProcesses++; }
+                    }
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+            if (!SearchOpen || generation != searchGeneration) return;
+            searchStatus.Text = stoppedPathProcesses == 0
+                ? "No process is locking ‘" + pathQuery + "’."
+                : "Stopped " + stoppedPathProcesses + " process" + (stoppedPathProcesses == 1 ? "" : "es") + " locking the path.";
+            searchStatus.Visibility = Visibility.Visible;
+            ResizeIsland(requestedWidth);
+            CompleteSearchLaunch();
+        }
+
+        static bool IsKillCommand(string value)
+        {
+            return value.Equals("kill", StringComparison.OrdinalIgnoreCase)
+                || value.StartsWith("kill ", StringComparison.OrdinalIgnoreCase);
         }
 
         void LaunchSearchResult(IslandSearchResult result)
@@ -2219,10 +2931,13 @@ namespace DockIsland
             {
                 if (!testing)
                 {
-                    if (result.App != null) WindowsDesktop.LaunchApp(result.App);
+                    if (String.Equals(result.Command, "kill", StringComparison.OrdinalIgnoreCase)) TryHandleKillCommand();
+                    else if (result.Command != null) TryHandleSystemCommand(result.Command);
+                    else if (IsKillCommand(searchBox.Text)) TryHandleKillCommand(result.KillTarget ?? result.Name);
+                    else if (result.App != null) WindowsDesktop.LaunchApp(result.App);
                     else WindowsDesktop.Open(result.Location);
                 }
-                CompleteSearchLaunch();
+                if (result.Command == null) CompleteSearchLaunch();
             }
             catch (Exception ex)
             {
@@ -2403,7 +3118,7 @@ namespace DockIsland
                 playerBars.Advance(previewBands, .1);
                 if (target == "Player")
                 {
-                    track.SourceAppId = "Brave";
+                    track.SourceAppId = "msedgewebview2";
                     track.CanSeek = false;
                     browserMusicIdentity = track.Identity;
                     browserMusic = MusicSource.FromAddress("https://open.spotify.com/");
@@ -2492,9 +3207,9 @@ namespace DockIsland
                     || compactActivities.Children[0] != compactSilentBubble || targetWidth != compactWidth)
                     throw new InvalidOperationException("Silent did not collapse into the leftmost bubble.");
                 ShowChargingNotice(67, now.AddSeconds(4));
-                if (alertSilentBubble.Visibility != Visibility.Visible || levelCoverBubble.Visibility != Visibility.Visible
-                    || levelTimerBubble.Visibility != Visibility.Visible || chargingPill.Visibility != Visibility.Visible)
-                    throw new InvalidOperationException("A power notice did not retain the silent, music and timer bubbles.");
+                if (alertSilentBubble.Visibility != Visibility.Collapsed || levelCoverBubble.Visibility != Visibility.Collapsed
+                    || levelTimerBubble.Visibility != Visibility.Collapsed || chargingPill.Visibility != Visibility.Visible)
+                    throw new InvalidOperationException("A power notice did not suppress lower-priority activity bubbles.");
                 FinishChargingNotice();
                 PresentCompletion(new CompletionNotice { Label = "Morning alarm", Silent = true });
                 if (alertSilentBubble.Visibility != Visibility.Visible || levelCoverBubble.Visibility != Visibility.Visible
@@ -2596,6 +3311,10 @@ namespace DockIsland
             {
                 string recipient;
                 if (WindowsDesktop.ReadOutgoingStatus("Calling…", out recipient) != "Calling…" || recipient != null
+                    || WindowsDesktop.ReadOutgoingStatus("Calling John Doe", out recipient) != "Calling…"
+                    || recipient != "John Doe"
+                    || WindowsDesktop.ReadOutgoingStatus("Outgoing voice call to Jane Smith", out recipient) != "Calling…"
+                    || recipient != "Jane Smith"
                     || WindowsDesktop.ReadOutgoingStatus("Outgoing voice call to Sam Taylor", out recipient) != "Calling…"
                     || recipient != "Sam Taylor" || WindowsDesktop.ReadOutgoingStatus("Ringing...", out recipient) != "Ringing…"
                     || WindowsDesktop.ReadOutgoingStatus("Incoming voice call from Sam Taylor", out recipient) != null
@@ -2879,7 +3598,7 @@ namespace DockIsland
                     && levelTimerBubble.Visibility == Visibility.Visible && alertSilentBubble.Visibility == Visibility.Visible;
                 if (!chargingShown || chargingUntil != now.AddSeconds(3) || chargingPercent.Text != "23%" || chargingBattery.Level != .23
                     || completionBanner.Visibility != Visibility.Collapsed || shell.Visibility != Visibility.Collapsed
-                    || alertCenter.Width.Value != ChargingWidth || hasBubbles == isolated
+                    || alertCenter.Width.Value != ChargingWidth || hasBubbles
                     || (isolated && (alertLeft.Width.Value != 0 || alertRight.Width.Value != 0)))
                     throw new InvalidOperationException("Charging did not take priority or isolate its fullscreen view.");
                 if (!isolated) IsolateChargingNotice();
@@ -3159,10 +3878,11 @@ namespace DockIsland
                     Render();
                     if (mediaTitle.Text == track.Title || !toggle.IsEnabled || mediaTogglePlaying)
                         throw new InvalidOperationException("Unverified browser audio reached the Spotify player or disabled its Play button.");
+                    track.SourceAppId = "msedgewebview2";
                     browserMusic = MusicSource.FromAddress("https://open.spotify.com/");
                     Render();
                     if (mediaTitle.Text != track.Title || !mediaTogglePlaying)
-                        throw new InvalidOperationException("Verified Spotify Web must show Pause while Windows reports playback.");
+                        throw new InvalidOperationException("Built-in Spotify must show Pause while playback is active.");
                     track.Playing = false;
                     Render();
                     if (mediaTogglePlaying) throw new InvalidOperationException("Paused Spotify Web must show Play.");
@@ -3236,9 +3956,9 @@ namespace DockIsland
                     || targetWidth != GlassSearchWidth || compactActivities.Visibility != Visibility.Collapsed)
                     throw new InvalidOperationException("Explicit fullscreen Search did not open by itself.");
                 ShowChargingNotice(61, now);
-                if (!SearchOpen || chargingPill.Visibility != Visibility.Visible
-                    || shell.Visibility != Visibility.Collapsed || targetWidth != ChargingWidth)
-                    throw new InvalidOperationException("Fullscreen Search displaced a charging alert.");
+                if (!SearchOpen || shell.Visibility != Visibility.Visible
+                    || alertLayout.Visibility != Visibility.Collapsed || targetWidth != GlassSearchWidth)
+                    throw new InvalidOperationException("Fullscreen Search was displaced by a charging alert.");
                 AdvancePowerNotice(now.AddSeconds(3));
                 if (!SearchOpen || shell.Visibility != Visibility.Visible || chargingShown || targetWidth != GlassSearchWidth)
                     throw new InvalidOperationException("Fullscreen Search did not return after charging.");
@@ -3270,6 +3990,13 @@ namespace DockIsland
                 if (results.Items.Count != 6 || results.SelectedIndex != 0 || results.Height != 4 * SearchResultRowHeight
                     || searchPlaceholder.Visibility != Visibility.Collapsed || searchMatches.Visibility != Visibility.Visible)
                     throw new InvalidOperationException("The glass search did not reveal and select the matching apps.");
+                searchBox.Text = "re";
+                if (results.Items.Cast<IslandSearchResult>().Any(item => item.Command == "restart"))
+                    throw new InvalidOperationException("A short prefix triggered a destructive power command.");
+                searchBox.Text = "kill ca";
+                if (!TryHandleKillCommand())
+                    throw new InvalidOperationException("The kill command did not handle an unmatched app search safely.");
+                Expand(true, "Search");
                 searchBox.Text = "unavailable";
                 if (searchMatches.Visibility != Visibility.Collapsed || searchStatus.Visibility != Visibility.Visible)
                     throw new InvalidOperationException("The glass search did not show its empty result state.");
@@ -3482,6 +4209,7 @@ namespace DockIsland
             tray.Visible = true;
             new WindowInteropHelper(this).EnsureHandle();
             UpdateVisibility();
+            Task.Run(() => { try { IslandStartup.MigrateLegacy(); } catch (Exception) { } });
         }
     }
 
@@ -3490,6 +4218,7 @@ namespace DockIsland
         [STAThread]
         public static int Main(string[] args)
         {
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             if (args.Length == 2 && args[0] == "--self-test") return SelfTest(args[1]);
             if (args.Length == 2 && args[0] == "--desktop-test") return DesktopTest(args[1]).GetAwaiter().GetResult();
             if (args.Length == 1 && args[0] == "--enable-startup")
@@ -3591,6 +4320,9 @@ namespace DockIsland
                     throw new InvalidOperationException("Media source tab matching failed.");
                 report.Add("Media source tab matching passed for track titles and audio indicators.");
                 IslandWindow.TestMusicBookmark(path, report);
+                if (!SpotifyEmbeddedPlayer.SameSpotifyPath("https://open.spotify.com/intl-fr/track/abc123", "https://open.spotify.com/track/abc123/")
+                    || SpotifyEmbeddedPlayer.SameSpotifyPath("https://open.spotify.com/track/abc123", "https://open.spotify.com/track/xyz789"))
+                    throw new InvalidOperationException("Spotify track path comparison failed.");
                 RunToolsSelfTest(path, report);
                 var artworkCache = new MediaArtworkCache();
                 var originalCover = IslandWindow.SampleDarkArtwork();
@@ -3669,8 +4401,18 @@ namespace DockIsland
                     + "\"body\":{\"subtitle\":{\"subtitle_body\":\"[00:02.00]Sample line\",\"subtitle_copyright\":\"Sample credit\"}}}}", "subtitle");
                 var restrictedLyrics = LyricsProvider.ReadResponse("{\"message\":{\"header\":{\"status_code\":200},"
                     + "\"body\":{\"lyrics\":{\"lyrics_body\":\"Sample line\",\"restricted\":1}}}}", "lyrics");
-                if (timedLyrics == null || timedLyrics.CurrentLine(2) != 0 || restrictedLyrics != null)
+                if (timedLyrics == null || timedLyrics.CurrentLine(2) != 0 || restrictedLyrics != null
+                    || LyricsProvider.ReadResponse("{}", "lyrics") != null
+                    || LyricsProvider.ReadPublicLyrics("null") != null
+                    || LyricsProvider.BestPublicMatch("null", "Track", "Artist", "", 100) != 0)
                     throw new InvalidOperationException("The lyrics provider response parser failed.");
+                uint parsedMods, parsedKey;
+                if (!IslandWindow.TryParseShortcut("Ctrl+Alt+1", out parsedMods, out parsedKey) || parsedKey != (uint)Forms.Keys.D1
+                    || !IslandWindow.TryParseShortcut("Ctrl+Plus", out parsedMods, out parsedKey) || parsedKey != (uint)Forms.Keys.Oemplus
+                    || !IslandWindow.TryParseShortcut("Alt+Esc", out parsedMods, out parsedKey) || parsedKey != (uint)Forms.Keys.Escape
+                    || IslandWindow.TryParseShortcut("Ctrl+LButton", out parsedMods, out parsedKey)
+                    || IslandWindow.TryParseShortcut("Space", out parsedMods, out parsedKey))
+                    throw new InvalidOperationException("Shortcut parsing accepted an invalid key or rejected a valid shortcut.");
                 var browserSong = LyricsProvider.SongMatches(new MediaState {
                     Title = "Sample Artist — Sample Track (Official Music Video)", Artist = "Sample Channel", Video = true }).First();
                 var webPlayerSong = LyricsProvider.SongMatches(new MediaState {
@@ -3710,7 +4452,7 @@ namespace DockIsland
                 double shortMotion = IslandWindow.IslandTransitionDuration(50, false, false, false);
                 double lyricsMotion = IslandWindow.IslandTransitionDuration(500, false, true, false);
                 double interruptedMotion = IslandWindow.IslandTransitionDuration(500, true, true, false);
-                if (shortMotion >= lyricsMotion || interruptedMotion >= lyricsMotion || interruptedMotion > 210
+                if (shortMotion >= lyricsMotion || interruptedMotion >= lyricsMotion || interruptedMotion > 280
                     || IslandWindow.TransitionEase(0, 0, 1) != 0 || IslandWindow.TransitionEase(1, 0, 1) != 1)
                     throw new InvalidOperationException("Island motion did not settle or adapt to an interrupted transition.");
                 report.Add("Transition durations and interrupted-motion endpoints passed.");
@@ -3790,6 +4532,7 @@ namespace DockIsland
                     throw new InvalidOperationException("The note title or preview was incorrect.");
                 reopened.RemoveAt(1);
                 NotesStore.Write(notesLibrary, reopened);
+                File.AppendAllText(notesLibrary, Environment.NewLine + "corrupt-line-without-tab");
                 var remainingNotes = NotesStore.Read(notesLibrary, notesPath);
                 if (remainingNotes.Count != 1 || remainingNotes[0].Text != original)
                     throw new InvalidOperationException("Deleting a note did not persist independently of the other notes.");

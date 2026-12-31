@@ -64,17 +64,18 @@ namespace DockIsland
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
+                    if (String.IsNullOrWhiteSpace(line)) continue;
                     int tab = line.IndexOf('\t');
                     long ticks;
                     if (tab < 0 || !Int64.TryParse(line.Substring(0, tab), NumberStyles.None, CultureInfo.InvariantCulture, out ticks)
                         || ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
-                        throw new InvalidDataException("A saved note has an invalid date.");
+                        continue;
                     try
                     {
                         notes.Add(new IslandNote { ModifiedUtc = new DateTime(ticks, DateTimeKind.Utc),
                             Text = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(tab + 1))) });
                     }
-                    catch (FormatException ex) { throw new InvalidDataException("A saved note could not be read.", ex); }
+                    catch (FormatException) { }
                 }
             }
             return notes;

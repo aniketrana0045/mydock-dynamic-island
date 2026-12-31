@@ -114,6 +114,8 @@ namespace DockIsland
         System.Windows.Shapes.Path levelGlyph;
         DateTime levelUntil, nextBrightnessCheck, chargingUntil;
         Dictionary<string, int> brightnessLevels = new Dictionary<string, int>();
+        ManagementEventWatcher brightnessWatcher;
+        bool brightnessWatcherStarted, brightnessWatcherStopped;
         bool brightnessReading, levelBannerShown, chargingShown, chargingIsolated;
         double alertWidth = LevelPillWidth;
         IInputElement levelReturnFocus;
@@ -123,7 +125,7 @@ namespace DockIsland
         readonly Queue<Tuple<int, PowerNotice>> pendingPowerNotices = new Queue<Tuple<int, PowerNotice>>();
         readonly List<Tuple<LevelKind, int>> pendingLevels = new List<Tuple<LevelKind, int>>();
         int? pendingLowBattery;
-        int displayedLevelPercent;
+        int displayedLevelPercent, emptyBrightnessReads;
         bool enablingEnergySaver;
         FrameworkElement animatedPriorityPill;
         DateTime animatedPriorityUntil;
@@ -260,6 +262,14 @@ namespace DockIsland
                 || (levelBannerShown && (levelKind == LevelKind.Brightness) != (kind == LevelKind.Brightness)))
             {
                 QueueLevelNotice(kind, percent);
+                if (chargingShown)
+                {
+                    levelPill.Visibility = Visibility.Collapsed;
+                    alertSilentBubble.Visibility = Visibility.Collapsed;
+                    levelCoverBubble.Visibility = Visibility.Collapsed;
+                    levelBarsBubble.Visibility = Visibility.Collapsed;
+                    levelTimerBubble.Visibility = Visibility.Collapsed;
+                }
                 return;
             }
             if (levelBannerShown && levelKind == LevelKind.Silent && silentVolume && kind != LevelKind.Silent) return;
@@ -270,7 +280,11 @@ namespace DockIsland
                 PrepareIslandTransition();
                 levelReturnFocus = IsKeyboardFocusWithin ? Keyboard.FocusedElement : null;
                 levelBannerShown = true;
-                shell.Visibility = Visibility.Collapsed;
+                // Keep the shell mounted during the resize. Only its idle row
+                // is hidden, avoiding a native visibility toggle that produces
+                // the brief off/on blink seen during brightness changes.
+                shell.Visibility = Visibility.Visible;
+                compactActivities.Visibility = Visibility.Collapsed;
                 levelPill.Visibility = Visibility.Visible;
                 alertLayout.Visibility = Visibility.Visible;
             }
@@ -287,8 +301,8 @@ namespace DockIsland
             levelRail.BeginAnimation(LevelBar.LevelProperty, null);
             levelRail.Level = to;
             if (!opening && AnimateIsland && from != to)
-                levelRail.BeginAnimation(LevelBar.LevelProperty, new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(110))
-                    { FillBehavior = FillBehavior.Stop, EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } });
+                levelRail.BeginAnimation(LevelBar.LevelProperty, new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(175))
+                    { FillBehavior = FillBehavior.Stop, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut } });
             AutomationName(levelPill, kind == LevelKind.Silent ? "Silent" : kind + " " + Math.Round(to * 100) + "%");
             levelUntil = now.AddSeconds(kind == LevelKind.Silent ? 3 : 1);
             RenderAlertActivities();
@@ -323,11 +337,60 @@ namespace DockIsland
         void RenderAlertActivities()
         {
             RenderCallVisibility();
-            alertLayout.Visibility = ShowingAlertBubbles ? Visibility.Visible : Visibility.Collapsed;
-            shell.Visibility = ShowingAlertBubbles || (fullScreen && !SearchOpen) ? Visibility.Collapsed : Visibility.Visible;
+            // The compact/idle row is a fallback surface. Never leave it in
+            // the visual tree while another Island surface is active; doing
+            // so lets its pill briefly overlap calls, alerts, or the player.
+            bool silentCompactTransition = silentVolume && levelKind == LevelKind.Silent
+                && !chargingShown && !expanded && !showingPlayer && !showingTimer;
+            bool idleSurfaceAllowed = !expanded && !showingPlayer && !showingTimer
+                && (!ShowingAlertBubbles || silentCompactTransition) && !chargingShown && !SearchOpen;
+            compactActivities.Visibility = idleSurfaceAllowed
+                ? Visibility.Visible : Visibility.Collapsed;
+            if (SearchOpen && ShowingCall)
+            {
+                // Calls are the only activity allowed to share the screen
+                // with Search. Keep the call card at the top and place the
+                // glass Search panel directly beneath it.
+                alertLayout.Visibility = Visibility.Visible;
+                shell.Visibility = Visibility.Visible;
+                shell.Margin = new Thickness(0, (ShowingCompactCall ? CompactCallHeight : CallHeight) + CallMediaGap, 0, 0);
+                chargingPill.Visibility = Visibility.Collapsed;
+                levelPill.Visibility = Visibility.Collapsed;
+                bool callMediaBubble = incomingCall != null && incomingCall.Connected && track != null;
+                // Keep artwork on the left and put its visualizer on the right
+                // side of the call card, never between artwork and the call.
+                PlaceMediaVisualizer(false);
+                alertLeftRow.Visibility = callMediaBubble ? Visibility.Visible : Visibility.Collapsed;
+                alertRightRow.Visibility = callMediaBubble ? Visibility.Visible : Visibility.Collapsed;
+                alertCenter.Width = new GridLength(ShowingCompactCall ? CompactCallWidth : CallWidth);
+                alertLeft.Width = new GridLength(callMediaBubble ? LevelBubbleWidth + LevelBubbleGap : 0);
+                alertRight.Width = new GridLength(callMediaBubble ? LevelBubbleWidth + LevelBubbleGap : 0);
+                levelCoverBubble.Visibility = callMediaBubble ? Visibility.Visible : Visibility.Collapsed;
+                levelBarsBubble.Visibility = callMediaBubble ? Visibility.Visible : Visibility.Collapsed;
+                if (callMediaBubble)
+                {
+                    SetCover(levelCover, levelCoverGlyph, track);
+                    levelBars.Paused = !track.Playing;
+                }
+                return;
+            }
+            if (SearchOpen)
+            {
+                alertLayout.Visibility = Visibility.Collapsed;
+                shell.Visibility = Visibility.Visible;
+                shell.Margin = new Thickness(0);
+                if (Math.Abs(targetWidth - GlassSearchWidth) > .5) ResizeIsland(GlassSearchWidth);
+                return;
+            }
+            shell.Margin = new Thickness(0);
+            alertLayout.Visibility = ShowingAlertBubbles && !SearchOpen ? Visibility.Visible : Visibility.Collapsed;
+            shell.Visibility = (ShowingAlertBubbles && !SearchOpen) || (fullScreen && !SearchOpen) ? Visibility.Collapsed : Visibility.Visible;
             UpdatePriorityMotion();
             if (!ShowingAlertBubbles) return;
-            bool isolated = fullScreen || (chargingShown && chargingIsolated);
+            // Charging and Charger Disconnected are the highest-priority
+            // power notices. Suppress every lower-priority side activity
+            // while either notice is visible.
+            bool isolated = fullScreen || chargingShown;
             bool music = !isolated && track != null && minimizedMediaIdentity == null;
             bool timer = !isolated && countdown.Active;
             bool silent = !isolated && silentVolume && !(levelBannerShown && levelKind == LevelKind.Silent);
@@ -343,9 +406,11 @@ namespace DockIsland
             alertCenter.Width = new GridLength(pillWidth);
             alertLeft.Width = alertRight.Width = new GridLength(sides);
             bool callHasPanel = ShowingCallMediaPlayer || ShowingCallTools;
+            PlaceMediaVisualizer(false);
             alertLeftRow.VerticalAlignment = alertRightRow.VerticalAlignment = callHasPanel ? VerticalAlignment.Top : VerticalAlignment.Stretch;
             alertLeftRow.Height = alertRightRow.Height = callHasPanel ? CallHeight : Double.NaN;
             alertSilentBubble.Visibility = silent ? Visibility.Visible : Visibility.Collapsed;
+            levelPill.Visibility = levelBannerShown && !chargingShown ? Visibility.Visible : Visibility.Collapsed;
             levelCoverBubble.Visibility = levelBarsBubble.Visibility = music ? Visibility.Visible : Visibility.Collapsed;
             levelTimerBubble.Visibility = timer ? Visibility.Visible : Visibility.Collapsed;
             if (music)
@@ -354,8 +419,20 @@ namespace DockIsland
                 levelBars.Paused = !track.Playing;
             }
             if (timer)
-                levelTimerGauge.SetFraction((double)countdown.Remaining.Ticks / countdown.Duration.Ticks);
+                levelTimerGauge.SetFraction(countdown.Duration.Ticks == 0 ? 0 : (double)countdown.Remaining.Ticks / countdown.Duration.Ticks);
             if (resized) ResizeIsland(requestedWidth);
+        }
+
+        void PlaceMediaVisualizer(bool withMediaBubble)
+        {
+            var current = levelBarsBubble.Parent as Panel;
+            var target = withMediaBubble ? alertLeftRow : alertRightRow;
+            if (current == target) return;
+            if (current != null) current.Children.Remove(levelBarsBubble);
+            target.Children.Add(levelBarsBubble);
+            levelBarsBubble.Margin = withMediaBubble
+                ? new Thickness(LevelBubbleGap, 0, LevelBubbleGap, 0)
+                : new Thickness(LevelBubbleGap, 0, 0, 0);
         }
 
         void PrepareSilentBadgeCollapse()
@@ -414,10 +491,15 @@ namespace DockIsland
             if (!levelBannerShown) return;
             if (animateSilentBadge) PrepareSilentBadgeCollapse();
             PrepareIslandTransition();
+            levelRail.BeginAnimation(LevelBar.LevelProperty, null);
+            StopPriorityMotion();
             levelBannerShown = false;
             levelPill.Visibility = Visibility.Collapsed;
-            if (!ShowingAlertBubbles) alertLayout.Visibility = Visibility.Collapsed;
-            shell.Visibility = ShowingAlertBubbles ? Visibility.Collapsed : Visibility.Visible;
+            alertLayout.Opacity = 1;
+            // Reconcile both surfaces before starting the resize animation.
+            // This prevents the newly revealed idle pill from appearing in a
+            // separate frame above the collapsing brightness/volume pill.
+            RenderAlertActivities();
             ResizeIsland(requestedWidth);
             if (levelReturnFocus != null && IsActive) Keyboard.Focus(levelReturnFocus);
             levelReturnFocus = null;
@@ -518,7 +600,7 @@ namespace DockIsland
             SuspendBluetoothNotice();
             SuspendLevelNotice();
             completionBanner.Visibility = Visibility.Collapsed;
-            shell.Visibility = Visibility.Collapsed;
+            shell.Visibility = SearchOpen ? Visibility.Visible : Visibility.Collapsed;
             bool hasBatteryReading = percent >= 0 && percent <= 100;
             bool lowBattery = notice == PowerNotice.LowBattery;
             bool disconnected = notice == PowerNotice.Disconnected;
@@ -540,9 +622,10 @@ namespace DockIsland
             chargingBattery.Level = hasBatteryReading ? percent / 100.0 : 0;
             AutomationName(chargingPill, lowBattery ? chargingTitle.Text + ". Turn on Energy Saver"
                 : chargingTitle.Text + " " + chargingPercent.Text);
-            chargingPill.Visibility = alertLayout.Visibility = Visibility.Visible;
+            chargingPill.Visibility = Visibility.Visible;
+            alertLayout.Visibility = SearchOpen ? Visibility.Collapsed : Visibility.Visible;
             RenderAlertActivities();
-            ResizeIsland(requestedWidth);
+            ResizeIsland(SearchOpen ? GlassSearchWidth : requestedWidth);
             if (!testing)
             {
                 UpdateVisibility();
@@ -631,14 +714,94 @@ namespace DockIsland
             ResizeIsland(requestedWidth);
         }
 
+        void StartBrightnessWatcher()
+        {
+            if (testing || brightnessWatcherStarted || brightnessWatcherStopped) return;
+            brightnessWatcherStarted = true;
+            try
+            {
+                var scope = new ManagementScope(@"root\wmi");
+                var watcher = new ManagementEventWatcher(scope, new EventQuery("SELECT * FROM WmiMonitorBrightnessEvent"));
+                watcher.EventArrived += OnBrightnessEvent;
+                watcher.Start();
+                if (brightnessWatcherStopped)
+                {
+                    try { watcher.Stop(); } catch (Exception) { }
+                    try { watcher.Dispose(); } catch (Exception) { }
+                    return;
+                }
+                brightnessWatcher = watcher;
+            }
+            catch (Exception) { }
+        }
+
+        void OnBrightnessEvent(object sender, EventArrivedEventArgs e)
+        {
+            if (brightnessWatcherStopped) return;
+            try
+            {
+                var ev = e.NewEvent;
+                if (ev == null) return;
+                object raw = ev["Brightness"];
+                if (!(raw is byte)) return;
+                int level = (byte)raw;
+                if (level < 0 || level > 100) return;
+                string key = ev["InstanceName"] as string ?? "";
+                Dispatcher.BeginInvoke(new Action(() => {
+                    if (brightnessWatcherStopped) return;
+                    int previous;
+                    if (key.Length > 0)
+                    {
+                        if (!brightnessLevels.TryGetValue(key, out previous) || previous != level)
+                        {
+                            brightnessLevels[key] = level;
+                            ShowLevelBanner(LevelKind.Brightness, level, DateTime.UtcNow);
+                        }
+                    }
+                    else
+                        ShowLevelBanner(LevelKind.Brightness, level, DateTime.UtcNow);
+                }));
+            }
+            catch (Exception) { }
+        }
+
+        void StopBrightnessWatcher()
+        {
+            brightnessWatcherStopped = true;
+            var watcher = brightnessWatcher;
+            brightnessWatcher = null;
+            if (watcher == null) return;
+            try { watcher.Stop(); } catch (Exception) { }
+            try { watcher.Dispose(); } catch (Exception) { }
+        }
+
         async void PollBrightness(DateTime now)
         {
             if (brightnessReading || now < nextBrightnessCheck) return;
             brightnessReading = true;
             try
             {
-                var readings = await Task.Run((Func<Dictionary<string, int>>)DisplayBrightness.Read);
-                nextBrightnessCheck = DateTime.UtcNow.AddMilliseconds(readings.Count == 0 ? 4000 : 320);
+                bool initWatcher = !brightnessWatcherStarted && !brightnessWatcherStopped;
+                var readings = await Task.Run(() => {
+                    var current = DisplayBrightness.Read();
+                    if (initWatcher) StartBrightnessWatcher();
+                    return current;
+                });
+                if (brightnessWatcher != null)
+                {
+                    emptyBrightnessReads = 0;
+                    nextBrightnessCheck = DateTime.UtcNow.AddSeconds(30);
+                }
+                else if (readings.Count == 0)
+                {
+                    emptyBrightnessReads++;
+                    nextBrightnessCheck = DateTime.UtcNow.AddMilliseconds(emptyBrightnessReads >= 5 ? 30000 : 5000);
+                }
+                else
+                {
+                    emptyBrightnessReads = 0;
+                    nextBrightnessCheck = DateTime.UtcNow.AddMilliseconds(5000);
+                }
                 foreach (var reading in readings)
                 {
                     int previous;

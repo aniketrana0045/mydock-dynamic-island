@@ -174,9 +174,20 @@ namespace DockIsland
         readonly Type controlsType = RuntimeType(Prefix + "GlobalSystemMediaTransportControlsSessionPlaybackControls");
         readonly Type propertiesType = RuntimeType(Prefix + "GlobalSystemMediaTransportControlsSessionMediaProperties");
         readonly Type timelineType = RuntimeType(Prefix + "GlobalSystemMediaTransportControlsSessionTimelineProperties");
+        readonly Type streamReferenceType = RuntimeType("Windows.Storage.Streams.IRandomAccessStreamReference");
+        readonly Type streamContentType = RuntimeType("Windows.Storage.Streams.IRandomAccessStreamWithContentType");
+        static readonly Type randomAccessStreamType = RuntimeType("Windows.Storage.Streams.IRandomAccessStream");
+        static readonly MethodInfo asStreamMethod = typeof(System.IO.WindowsRuntimeStreamExtensions)
+            .GetMethod("AsStream", new[] { randomAccessStreamType });
         static readonly MethodInfo asTask = typeof(WindowsRuntimeSystemExtensions).GetMethods()
             .Single(m => m.Name == "AsTask" && m.IsGenericMethodDefinition && m.GetParameters().Length == 1
                 && m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1");
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Tuple<Type, string>, MethodInfo> methodCache
+            = new System.Collections.Concurrent.ConcurrentDictionary<Tuple<Type, string>, MethodInfo>();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Tuple<Type, string>, PropertyInfo> propertyCache
+            = new System.Collections.Concurrent.ConcurrentDictionary<Tuple<Type, string>, PropertyInfo>();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Tuple<MethodInfo, PropertyInfo>> waitForCache
+            = new System.Collections.Concurrent.ConcurrentDictionary<Type, Tuple<MethodInfo, PropertyInfo>>();
         object manager, session;
         readonly MediaArtworkCache artwork = new MediaArtworkCache();
 
@@ -187,33 +198,37 @@ namespace DockIsland
 
         static object Call(Type type, object target, string method, params object[] args)
         {
-            return type.GetMethod(method).Invoke(target, args);
+            var info = methodCache.GetOrAdd(Tuple.Create(type, method), k => k.Item1.GetMethod(k.Item2));
+            return info.Invoke(target, args);
         }
 
         static object Read(Type type, object target, string property)
         {
-            return type.GetProperty(property).GetValue(target);
+            var info = propertyCache.GetOrAdd(Tuple.Create(type, property), k => k.Item1.GetProperty(k.Item2));
+            return info.GetValue(target);
         }
 
         internal static async Task<object> WaitFor(object operation, Type resultType)
         {
-            var task = (Task)asTask.MakeGenericMethod(resultType).Invoke(null, new[] { operation });
+            var entry = waitForCache.GetOrAdd(resultType, t => {
+                var method = asTask.MakeGenericMethod(t);
+                var resultProp = method.ReturnType.GetProperty("Result");
+                return Tuple.Create(method, resultProp);
+            });
+            var task = (Task)entry.Item1.Invoke(null, new[] { operation });
             await task;
-            return task.GetType().GetProperty("Result").GetValue(task);
+            return entry.Item2.GetValue(task);
         }
 
         async Task<ImageSource> ReadArtwork(object properties)
         {
             var thumbnail = Read(propertiesType, properties, "Thumbnail");
             if (thumbnail == null) return null;
+            object stream = null;
             try
             {
-                var referenceType = RuntimeType("Windows.Storage.Streams.IRandomAccessStreamReference");
-                var contentType = RuntimeType("Windows.Storage.Streams.IRandomAccessStreamWithContentType");
-                var randomAccessType = RuntimeType("Windows.Storage.Streams.IRandomAccessStream");
-                var stream = await WaitFor(Call(referenceType, thumbnail, "OpenReadAsync"), contentType);
-                var convert = typeof(System.IO.WindowsRuntimeStreamExtensions).GetMethod("AsStream", new[] { randomAccessType });
-                using (var input = (System.IO.Stream)convert.Invoke(null, new[] { stream }))
+                stream = await WaitFor(Call(streamReferenceType, thumbnail, "OpenReadAsync"), streamContentType);
+                using (var input = (System.IO.Stream)asStreamMethod.Invoke(null, new[] { stream }))
                 {
                     var image = new BitmapImage();
                     image.BeginInit();
@@ -227,6 +242,13 @@ namespace DockIsland
             }
             // A missing or unreadable image must not interrupt media controls.
             catch (Exception) { return null; }
+            finally
+            {
+                var disposableStream = stream as IDisposable;
+                if (disposableStream != null) disposableStream.Dispose();
+                var disposableThumb = thumbnail as IDisposable;
+                if (disposableThumb != null) disposableThumb.Dispose();
+            }
         }
 
         public async Task<MediaState> ReadAsync()
@@ -581,7 +603,7 @@ namespace DockIsland
 
         public static void LaunchApp(AppEntry app)
         {
-            Process.Start("explorer.exe", "\"shell:AppsFolder\\" + app.Id.Replace("\"", "") + "\"");
+            using (Process.Start("explorer.exe", "\"shell:AppsFolder\\" + app.Id.Replace("\"", "") + "\"")) { }
         }
 
         public static void Open(string target)
@@ -761,231 +783,9 @@ namespace DockIsland
             return null;
         }
 
-        public static Task<MusicSource> ReadMusicBrowserSourceAsync(MediaState media, bool identifyRegularYouTube = false)
+        public static async Task<bool> TryControlBrowserPlaybackAsync(MediaState media, bool playing)
         {
-            return Task.Run(() => {
-                string browser = BrowserProcess(media.SourceAppId);
-                if (browser == null) return null;
-                var match = FindMediaTab(MediaWindows(media.SourceAppId, browser), media);
-                if (match == null) return null;
-                try
-                {
-                    var tab = match.Item2;
-                    object selection;
-                    if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out selection)
-                        && ((SelectionItemPattern)selection).Current.IsSelected)
-                    {
-                        var root = AutomationElement.FromHandle(match.Item1);
-                        string address = ReadBrowserAddress(root);
-                        var source = address.Length > 0
-                            ? MusicSource.FromAddress(address) : MusicSource.FromTabTitle(tab.Current.Name);
-                        if (source == null) return identifyRegularYouTube && MusicSource.IsRegularYouTube(address, tab.Current.Name)
-                            ? MusicSource.RegularYouTube : null;
-                        var direct = ReadMusicPageLink(root, media.Title, source.Name);
-                        return direct ?? (source.Name == MusicSource.Spotify
-                            ? MusicSource.FromAddress("https://open.spotify.com/") : source);
-                    }
-                    string title = tab.Current.Name;
-                    if (identifyRegularYouTube && MusicSource.IsRegularYouTube("", title)) return MusicSource.RegularYouTube;
-                    return MusicSource.FromTabTitle(title) ?? SpotifyBackgroundSource(title, media);
-                }
-                catch (ElementNotAvailableException) { return null; }
-                catch (InvalidOperationException) { return null; }
-                catch (ArgumentException) { return null; }
-                catch (COMException) { return null; }
-            });
-        }
-
-        internal static MusicSource SpotifyBackgroundSource(string tabTitle, MediaState media)
-        {
-            if (media == null || media.Video || String.IsNullOrWhiteSpace(media.Title)
-                || String.IsNullOrWhiteSpace(media.Artist) || String.IsNullOrWhiteSpace(tabTitle))
-                return null;
-
-            // Spotify's Web Player puts the playing title and artists on its tab. Chromium may
-            // append audio, memory, or tab-state labels when the browser tab isn't selected.
-            string label = tabTitle.Trim();
-            string songAndArtist = media.Title.Trim() + " • " + media.Artist.Trim();
-            if (label.Equals(songAndArtist, StringComparison.OrdinalIgnoreCase)
-                || label.StartsWith(songAndArtist + " - ", StringComparison.OrdinalIgnoreCase))
-                return MusicSource.FromAddress("https://open.spotify.com/");
-            return null;
-        }
-
-        static MusicSource ReadMusicPageLink(AutomationElement root, string title, string provider)
-        {
-            if (root == null || String.IsNullOrWhiteSpace(title)) return null;
-            // The now-playing title in a web music player can link to the song even while browsing an album or playlist.
-            var links = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-            MusicSource result = null;
-            MusicSource nowPlaying = null;
-            bool titleConflict = false, nowPlayingConflict = false;
-            foreach (AutomationElement link in links)
-            {
-                bool sameTitle = String.Equals(link.Current.Name.Trim(), title.Trim(), StringComparison.OrdinalIgnoreCase);
-                if (!sameTitle) continue;
-                var value = link.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string;
-                var source = MusicSource.FromAddress(value);
-                if (source == null || source.Name != provider || source.TrackUrl.Length == 0) continue;
-                titleConflict |= result != null && result.TrackUrl != source.TrackUrl;
-                result = source;
-                if (provider == MusicSource.Spotify && IsInNowPlaying(link))
-                {
-                    nowPlayingConflict |= nowPlaying != null && nowPlaying.TrackUrl != source.TrackUrl;
-                    nowPlaying = source;
-                }
-            }
-            if (nowPlaying != null && !nowPlayingConflict) return nowPlaying;
-            return titleConflict ? null : result;
-        }
-
-        static bool IsInNowPlaying(AutomationElement link)
-        {
-            var walker = TreeWalker.ControlViewWalker;
-            var parent = walker.GetParent(link);
-            for (int depth = 0; parent != null && depth < 7; depth++)
-            {
-                if ((parent.Current.Name ?? "").IndexOf("now playing", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-                parent = walker.GetParent(parent);
-            }
-            return false;
-        }
-
-        static string ReadBrowserAddress(AutomationElement root)
-        {
-            var pending = new Queue<AutomationElement>();
-            var walker = TreeWalker.ControlViewWalker;
-            if (root != null) pending.Enqueue(root);
-            while (pending.Count > 0)
-            {
-                var element = pending.Dequeue();
-                var properties = element.Current;
-                if (properties.ControlType == ControlType.Document || properties.ControlType == ControlType.TabItem) continue;
-                if (properties.ControlType == ControlType.Edit && !properties.HasKeyboardFocus)
-                {
-                    string id = properties.AutomationId;
-                    string name = properties.Name ?? "";
-                    object pattern;
-                    if ((id == "addressEditBox" || id == "urlbar-input"
-                        || name.Equals("Address and search bar", StringComparison.OrdinalIgnoreCase)
-                        || name.IndexOf("enter address", StringComparison.OrdinalIgnoreCase) >= 0)
-                        && element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
-                        return ((ValuePattern)pattern).Current.Value ?? "";
-                }
-                for (var child = walker.GetFirstChild(element); child != null; child = walker.GetNextSibling(child))
-                    pending.Enqueue(child);
-            }
-            return "";
-        }
-
-        public static Task<AutomationElement> FindSavedSongPlayAsync(MusicBookmark song)
-        {
-            return Task.Run(() => {
-                foreach (var browser in new[] { "chrome", "msedge", "firefox", "brave", "vivaldi", "opera" })
-                {
-                    foreach (var window in MediaWindows(browser, browser))
-                    {
-                        try
-                        {
-                            var root = AutomationElement.FromHandle(window);
-                            var page = MusicSource.FromAddress(ReadBrowserAddress(root));
-                            if (page == null || page.Name != song.Provider) continue;
-                            var button = FindPlayOnMusicPage(root, song, page);
-                            if (button != null) return button;
-                        }
-                        catch (ElementNotAvailableException) { }
-                        catch (InvalidOperationException) { }
-                        catch (ArgumentException) { }
-                        catch (COMException) { }
-                    }
-                }
-                return null;
-            });
-        }
-
-        static AutomationElement FindPlayOnMusicPage(AutomationElement root, MusicBookmark song, MusicSource page)
-        {
-            bool hasLink = !String.IsNullOrEmpty(song.TrackUrl);
-            bool exactPage = hasLink && page.TrackUrl == song.TrackUrl;
-            var named = new List<AutomationElement>();
-            var primary = new List<AutomationElement>();
-            var buttons = root.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-            foreach (AutomationElement button in buttons)
-            {
-                var properties = button.Current;
-                if (!properties.IsEnabled) continue;
-                string name = TabWords(properties.Name);
-                if (MatchesSavedPlayLabel(name, song, exactPage || hasLink))
-                {
-                    if (hasLink && ButtonSharesTrackLink(button, song.TrackUrl)) return button;
-                    if (exactPage || !hasLink) named.Add(button);
-                }
-                else if (exactPage && !properties.IsOffscreen && (name == "play" || name == "play k")
-                    && !IsInNowPlaying(button) && (song.Provider != MusicSource.Apple || !song.TrackUrl.Contains("?i=")))
-                    primary.Add(button);
-            }
-            if (named.Count == 1) return named[0];
-            return primary.Count == 1 ? primary[0] : null;
-        }
-
-        internal static bool MatchesSavedPlayLabel(string label, MusicBookmark song, bool allowTitleOnly)
-        {
-            string title = "play " + TabWords(song.Title);
-            string artist = TabWords(song.Artist);
-            string name = TabWords(label);
-            return ((allowTitleOnly || artist.Length == 0) && name == title)
-                || (artist.Length > 0 && (name == title + " " + artist || name == title + " by " + artist));
-        }
-
-        static bool ButtonSharesTrackLink(AutomationElement button, string url)
-        {
-            var walker = TreeWalker.ControlViewWalker;
-            var row = walker.GetParent(button);
-            for (int depth = 0; row != null && depth < 4; depth++, row = walker.GetParent(row))
-            {
-                var type = row.Current.ControlType;
-                if (type != ControlType.DataItem && type != ControlType.TreeItem && type != ControlType.ListItem) continue;
-                var links = row.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-                foreach (AutomationElement link in links)
-                {
-                    var target = MusicSource.FromAddress(link.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string);
-                    if (target != null && target.TrackUrl == url) return true;
-                }
-                break;
-            }
-            return false;
-        }
-
-        public static Task<bool> InvokeSavedSongPlayAsync(AutomationElement button)
-        {
-            return Task.Run(() => {
-                try
-                {
-                    object pattern;
-                    if (!button.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return false;
-                    ((InvokePattern)pattern).Invoke();
-                    return true;
-                }
-                catch (ElementNotAvailableException) { return false; }
-                catch (InvalidOperationException) { return false; }
-                catch (COMException) { return false; }
-            });
-        }
-
-        public static Task<bool> TryControlBrowserPlaybackAsync(MediaState media, bool playing)
-        {
-            return TryControlBrowserPlayerAsync(media, playing ? "play" : "pause", false);
-        }
-
-        public static Task<bool> TryControlSpotifyWebAsync(MediaState media, string action)
-        {
-            return TryControlBrowserPlayerAsync(media, action == "resume" ? "play" : action, true);
-        }
-
-        static async Task<bool> TryControlBrowserPlayerAsync(MediaState media, string action, bool spotifyOnly)
-        {
+            string action = playing ? "play" : "pause";
             var button = await Task.Run(() => {
                 string browser = BrowserProcess(media.SourceAppId);
                 if (browser == null) return null;
@@ -997,9 +797,6 @@ namespace DockIsland
                     if (!match.Item2.TryGetCurrentPattern(SelectionItemPattern.Pattern, out selection)
                         || !((SelectionItemPattern)selection).Current.IsSelected) return null;
                     var root = AutomationElement.FromHandle(match.Item1);
-                    var source = MusicSource.FromAddress(ReadBrowserAddress(root));
-                    if (source == null || (spotifyOnly && (source.Name != MusicSource.Spotify
-                        || (MediaTabScore(match.Item2.Current.Name, match.Item2.Current.HelpText, media.Title) & 2) == 0))) return null;
                     var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(
                         AutomationElement.ControlTypeProperty, ControlType.Button));
                     var matchingControls = new List<AutomationElement>();
@@ -1008,9 +805,8 @@ namespace DockIsland
                         var properties = item.Current;
                         if (properties.IsOffscreen || !properties.IsEnabled) continue;
                         string name = TabWords(properties.Name);
-                        if (name != action && name != action + " k" && name != action + " track") continue;
-                        if (IsInNowPlaying(item)) return item;
-                        matchingControls.Add(item);
+                        if (name == action || name == action + " k" || name == action + " track")
+                            matchingControls.Add(item);
                     }
                     return matchingControls.Count == 1 ? matchingControls[0] : null;
                 }
@@ -1018,77 +814,19 @@ namespace DockIsland
                 catch (InvalidOperationException) { return null; }
                 catch (COMException) { return null; }
             });
-            return button != null && await InvokeSavedSongPlayAsync(button);
-        }
-
-        public static async Task<bool> TrySeekSpotifyWebAsync(MediaState media, double seconds)
-        {
-            string browser = BrowserProcess(media.SourceAppId);
-            if (browser == null || media.Duration <= 0 || media.Video) return false;
-            double ratio = Math.Max(0, Math.Min(1, seconds / media.Duration));
-            var progress = await Task.Run(() => SetSpotifyProgress(media, browser, ratio));
-            if (progress == null) return false;
-
-            // Setting a browser range can succeed at the API level without moving playback.
-            for (int attempt = 0; attempt < 5; attempt++)
-            {
-                await Task.Delay(150);
-                bool moved = await Task.Run(() => {
-                    try
-                    {
-                        var range = progress.Current;
-                        return Math.Abs(range.Value - (range.Minimum + ratio * (range.Maximum - range.Minimum)))
-                            <= 2 * (range.Maximum - range.Minimum) / media.Duration;
-                    }
-                    catch (ElementNotAvailableException) { return false; }
-                    catch (InvalidOperationException) { return false; }
-                    catch (COMException) { return false; }
-                });
-                if (moved) return true;
-            }
-            return false;
-        }
-
-        static RangeValuePattern SetSpotifyProgress(MediaState media, string browser, double ratio)
-        {
-            foreach (var window in MediaWindows(media.SourceAppId, browser))
-            {
+            if (button == null) return false;
+            return await Task.Run(() => {
                 try
                 {
-                    var root = AutomationElement.FromHandle(window);
-                    if (root == null) continue;
-                    var documents = root.FindAll(TreeScope.Descendants, new PropertyCondition(
-                        AutomationElement.ControlTypeProperty, ControlType.Document));
-                    foreach (AutomationElement document in documents)
-                    {
-                        var source = MusicSource.FromAddress(document.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string);
-                        if (source == null || source.Name != MusicSource.Spotify
-                            || SpotifyBackgroundSource(document.Current.Name, media) == null) continue;
-
-                        var sliders = document.FindAll(TreeScope.Descendants, new PropertyCondition(
-                            AutomationElement.ControlTypeProperty, ControlType.Slider));
-                        foreach (AutomationElement slider in sliders)
-                        {
-                            var item = slider.Current;
-                            string name = TabWords(item.Name);
-                            if (!item.IsEnabled || (name != "change progress" && name != "playback position"
-                                && name != "playback progress")) continue;
-                            object pattern;
-                            if (!slider.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern)) continue;
-                            var range = (RangeValuePattern)pattern;
-                            var info = range.Current;
-                            if (info.IsReadOnly || info.Maximum <= info.Minimum) continue;
-                            range.SetValue(info.Minimum + ratio * (info.Maximum - info.Minimum));
-                            return range;
-                        }
-                    }
+                    object pattern;
+                    if (!button.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return false;
+                    ((InvokePattern)pattern).Invoke();
+                    return true;
                 }
-                catch (ElementNotAvailableException) { }
-                catch (InvalidOperationException) { }
-                catch (ArgumentException) { }
-                catch (COMException) { }
-            }
-            return null;
+                catch (ElementNotAvailableException) { return false; }
+                catch (InvalidOperationException) { return false; }
+                catch (COMException) { return false; }
+            });
         }
 
         static string SessionProcessName(string source)
@@ -1223,12 +961,25 @@ namespace DockIsland
             SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
         }
 
+        public static bool FocusIsland(IntPtr window)
+        {
+            if (window == IntPtr.Zero) return false;
+            // Search is an intentional keyboard interaction. Unlike passive alerts,
+            // it must own the foreground input queue so Windows Search cannot receive
+            // keystrokes underneath the Island.
+            SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x0203);
+            return SetForegroundWindow(window);
+        }
+
         public static bool IsFullScreenOn(IntPtr island, IntPtr foregroundBeforeIsland, Forms.Screen screen, IncomingCall call = null)
         {
             var foreground = GetForegroundWindow();
+            uint fgPid = 0;
+            if (foreground != IntPtr.Zero) GetWindowThreadProcessId(foreground, out fgPid);
             // Use the window that gave focus to the Island, since the z-order may include
             // a borderless wallpaper or a window on a different virtual desktop.
-            if (foreground == island) foreground = foregroundBeforeIsland;
+            if (foreground == island || (fgPid != 0 && fgPid == (uint)Process.GetCurrentProcess().Id))
+                foreground = foregroundBeforeIsland;
             if (foreground == island || !IsPresentationWindow(foreground)) return false;
 
             int notificationState;
@@ -1321,9 +1072,85 @@ namespace DockIsland
                 SetWindowPos(handle, IntPtr.Zero, x, y, 0, 0, 0x0015);
         }
 
+        public static void TrimCurrentWorkingSet()
+        {
+            try { SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1)); }
+            catch (Exception) { }
+        }
+
+        public static void TrimProcessTree(uint rootPid)
+        {
+            if (rootPid == 0) return;
+            try
+            {
+                var children = new Dictionary<uint, List<uint>>();
+                var snap = CreateToolhelp32Snapshot(0x00000002, 0);
+                if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return;
+                try
+                {
+                    var entry = new ProcessEntry32 { dwSize = (uint)Marshal.SizeOf(typeof(ProcessEntry32)) };
+                    if (Process32First(snap, ref entry))
+                    {
+                        do
+                        {
+                            List<uint> list;
+                            if (!children.TryGetValue(entry.th32ParentProcessID, out list))
+                            {
+                                list = new List<uint>();
+                                children[entry.th32ParentProcessID] = list;
+                            }
+                            list.Add(entry.th32ProcessID);
+                        }
+                        while (Process32Next(snap, ref entry));
+                    }
+                }
+                finally { CloseHandle(snap); }
+
+                var queue = new Queue<uint>();
+                var visited = new HashSet<uint>();
+                queue.Enqueue(rootPid);
+                visited.Add(rootPid);
+                while (queue.Count > 0)
+                {
+                    uint pid = queue.Dequeue();
+                    using (var proc = OpenProcess(0x0500, false, pid))
+                    {
+                        if (proc != null && !proc.IsInvalid)
+                            SetProcessWorkingSetSize(proc.DangerousGetHandle(), new IntPtr(-1), new IntPtr(-1));
+                    }
+                    List<uint> kids;
+                    if (children.TryGetValue(pid, out kids))
+                        foreach (uint kid in kids)
+                            if (visited.Add(kid)) queue.Enqueue(kid);
+                }
+            }
+            catch (Exception) { }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct ProcessEntry32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
         delegate bool EnumWindowsCallback(IntPtr window, IntPtr data);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32First(IntPtr snapshot, ref ProcessEntry32 entry);
+        [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry32 entry);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr data);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint command);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr window);

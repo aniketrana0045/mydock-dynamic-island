@@ -13,8 +13,8 @@ $manifest = Join-Path $PSScriptRoot 'Island.manifest'
 $icon = Join-Path $PSScriptRoot 'Island.ico'
 $alert = Join-Path $PSScriptRoot 'mixkit-guitar-notification-alert-2320.wav'
 $files = @('Island.cs', 'IslandTools.cs', 'IslandNotes.cs', 'IslandActivities.cs', 'IslandAlarms.cs', 'IslandCompletion.cs', 'IslandPreferences.cs', 'IslandLyrics.cs', 'ArtworkPalette.cs',
-    'TimerWheel.cs', 'BluetoothDevices.cs', 'WindowsIntegration.cs', 'IslandStartup.cs', 'AudioSpectrum.cs', 'IslandLevels.cs',
-    'IslandMusic.cs', 'IslandSavedPlayer.cs', 'SpotifyTabBridge.cs', 'IslandCalls.cs', 'EverythingSearch.cs') |
+    'TimerWheel.cs', 'BluetoothDevices.cs', 'WindowsIntegration.cs', 'TouchpadGestures.cs', 'IslandStartup.cs', 'AudioSpectrum.cs', 'IslandLevels.cs',
+    'IslandMusic.cs', 'IslandSavedPlayer.cs', 'SpotifyEmbeddedPlayer.cs', 'IslandCalls.cs', 'EverythingSearch.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
-& $compiler /nologo /target:winexe /optimize+ "/out:$OutputPath" "/win32manifest:$manifest" "/win32icon:$icon" "/resource:$alert,DockIsland.Alert.wav" @references @files
+& $compiler /nologo /warn:4 /target:winexe /optimize+ "/out:$OutputPath" "/win32manifest:$manifest" "/win32icon:$icon" "/resource:$alert,DockIsland.Alert.wav" @references @files
 if ($LASTEXITCODE -ne 0) { throw "Island compilation failed with exit code $LASTEXITCODE." }

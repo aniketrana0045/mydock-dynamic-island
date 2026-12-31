@@ -91,6 +91,7 @@ namespace DockIsland
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         static readonly Regex ArtistSeparator = new Regex(@"\s+(?:&|and)\s+|[,;]", RegexOptions.IgnoreCase);
         static readonly SemaphoreSlim PublicLyricsGate = new SemaphoreSlim(1, 1);
+        static readonly Random RetryJitter = new Random();
         static DateTimeOffset nextPublicRequest;
         static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
@@ -108,7 +109,11 @@ namespace DockIsland
 
         public static void SaveKey(string key)
         {
-            if (key.Length == 0) { File.Delete(KeyPath); return; }
+            if (key.Length == 0)
+            {
+                if (File.Exists(KeyPath)) File.Delete(KeyPath);
+                return;
+            }
             var encrypted = ProtectedData.Protect(Encoding.UTF8.GetBytes(key), null, DataProtectionScope.CurrentUser);
             IslandData.Write(KeyPath, Convert.ToBase64String(encrypted));
         }
@@ -188,7 +193,7 @@ namespace DockIsland
                             var retry = response.Headers.RetryAfter;
                             var now = DateTimeOffset.UtcNow;
                             var waitUntil = retry == null ? now.AddSeconds(30) : retry.Date ?? now.Add(retry.Delta ?? TimeSpan.FromSeconds(30));
-                            nextPublicRequest = waitUntil.AddMilliseconds(250 + new Random().Next(751));
+                            nextPublicRequest = waitUntil.AddMilliseconds(250 + RetryJitter.Next(751));
                             throw new HttpRequestException("The lyrics service requested a cooldown.");
                         }
                         response.EnsureSuccessStatusCode();
@@ -220,9 +225,11 @@ namespace DockIsland
 
         internal static int BestPublicMatch(string json, string title, string artist, string album, double seconds)
         {
+            if (String.IsNullOrWhiteSpace(json)) return 0;
             var records = new JavaScriptSerializer { MaxJsonLength = LyricsDocument.TextLimit }.Deserialize<PublicRecord[]>(json);
+            if (records == null || records.Length == 0) return 0;
             var names = ArtistSeparator.Split(artist).Select(name => name.Trim()).Where(name => name.Length > 0).ToArray();
-            return records.Where(record => !record.instrumental && (record.hasSyncedLyrics || record.hasPlainLyrics)
+            return records.Where(record => record != null && !record.instrumental && (record.hasSyncedLyrics || record.hasPlainLyrics)
                     && String.Equals(record.trackName, title, StringComparison.OrdinalIgnoreCase)
                     && ArtistSeparator.Split(record.artistName ?? "").Select(name => name.Trim()).Intersect(names, StringComparer.OrdinalIgnoreCase).Any()
                     && (seconds <= 0 || !record.duration.HasValue || Math.Abs(record.duration.Value - seconds) <= 8))
@@ -234,9 +241,9 @@ namespace DockIsland
 
         internal static LyricsDocument ReadPublicLyrics(string json)
         {
-            if (json == null) return null;
+            if (String.IsNullOrWhiteSpace(json)) return null;
             var record = new JavaScriptSerializer { MaxJsonLength = LyricsDocument.TextLimit }.Deserialize<PublicRecord>(json);
-            if (record.instrumental) return null;
+            if (record == null || record.instrumental) return null;
             var document = LyricsDocument.Parse(record.syncedLyrics ?? "");
             if (!document.Timed) document = LyricsDocument.Parse(record.plainLyrics ?? "");
             return document.Lines.Count > 0 ? document : null;
@@ -265,14 +272,19 @@ namespace DockIsland
 
         internal static LyricsDocument ReadResponse(string json, string kind)
         {
+            if (String.IsNullOrWhiteSpace(json)) return null;
             var serializer = new JavaScriptSerializer { MaxJsonLength = LyricsDocument.TextLimit };
             var root = serializer.Deserialize<Dictionary<string, object>>(json);
-            var message = (Dictionary<string, object>)root["message"];
-            var header = (Dictionary<string, object>)message["header"];
-            int status = Convert.ToInt32(header["status_code"], CultureInfo.InvariantCulture);
+            object messageObj, headerObj, statusObj, bodyObj;
+            if (root == null || !root.TryGetValue("message", out messageObj)) return null;
+            var message = messageObj as Dictionary<string, object>;
+            if (message == null || !message.TryGetValue("header", out headerObj)) return null;
+            var header = headerObj as Dictionary<string, object>;
+            if (header == null || !header.TryGetValue("status_code", out statusObj)) return null;
+            int status = Convert.ToInt32(statusObj, CultureInfo.InvariantCulture);
             if (status == 404) return null;
             if (status != 200) throw new InvalidDataException("The lyrics provider declined the request.");
-            var body = message["body"] as Dictionary<string, object>;
+            var body = message.TryGetValue("body", out bodyObj) ? bodyObj as Dictionary<string, object> : null;
             object entry, text, credit, restricted;
             if (body == null || !body.TryGetValue(kind, out entry)) return null;
             var lyrics = entry as Dictionary<string, object>;
@@ -308,7 +320,7 @@ namespace DockIsland
         string lyricsIdentity;
         bool lyricsOpen, lyricsReturnToMusic, lyricsFileDialog, lyricsShowingPause, lyricsShowingMuted;
         int activeLyric = -1;
-        long lyricFollowAfter, lyricScrollFrame;
+        long lyricFollowAfter, lyricScrollFrame, lastLyricHighlightCheck;
         double lyricScrollPosition, lyricScrollTarget, lyricScrollVelocity;
         bool lyricScrollByUser;
 
@@ -403,8 +415,8 @@ namespace DockIsland
                 backdrop.Clip = new RectangleGeometry(new Rect(e.NewSize), LyricsCornerRadius, LyricsCornerRadius);
             };
             lyricsArtworkLayer = new Border { Margin = new Thickness(-32), Opacity = .82,
-                CacheMode = new BitmapCache(.75),
-                Effect = new BlurEffect { Radius = 52, KernelType = KernelType.Gaussian, RenderingBias = RenderingBias.Quality } };
+                CacheMode = new BitmapCache(.15),
+                Effect = new BlurEffect { Radius = 16, KernelType = KernelType.Gaussian, RenderingBias = RenderingBias.Performance } };
             lyricsArtworkShade = new Border {
                 Background = new LinearGradientBrush(
                     new GradientStopCollection {
@@ -512,7 +524,6 @@ namespace DockIsland
             }
             lyricsReturnToMusic = expanded && page == "Music";
             ShowPlayer(true, true);
-            UpdateLyrics();
         }
 
         void BackFromLyrics()
@@ -551,9 +562,20 @@ namespace DockIsland
             lyricsButton.IsEnabled = track != null;
             if (lyricsIdentity != null && (track == null || track.Identity != lyricsIdentity))
             {
-                CancelLyricsRequest();
-                lyricsIdentity = null;
-                SetLyrics(null, "");
+                bool sameSong = track != null
+                    && String.Equals((track.Title ?? "").Trim(), (lyricsTitle.Text ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                    && String.Equals((track.Artist ?? "").Trim(), (lyricsArtist.Text ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                    && (lyricDocument != null || lyricsRequest != null);
+                if (sameSong)
+                {
+                    lyricsIdentity = track.Identity;
+                }
+                else
+                {
+                    CancelLyricsRequest();
+                    lyricsIdentity = null;
+                    SetLyrics(null, "");
+                }
             }
             if (track == null)
             {
@@ -627,6 +649,8 @@ namespace DockIsland
                 request = new CancellationTokenSource();
                 lyricsRequest = request;
                 var result = await LyricsProvider.FindAsync(song, request.Token);
+                while (resizingIsland && lyricsRequest == request && !request.Token.IsCancellationRequested)
+                    await Task.Delay(25, request.Token);
                 if (lyricsRequest == request)
                     SetLyrics(result, "Lyrics unavailable for this track.");
             }
@@ -759,6 +783,7 @@ namespace DockIsland
             var document = lyricDocument;
             Dispatcher.BeginInvoke(new Action(() => {
                 if (!lyricsOpen || lyricDocument != document || lyricFollowAfter != 0 || track == null || (!track.Playing && !allowPaused)) return;
+                if (lyricsScroll.ViewportHeight <= 0) return;
                 double offset = 0;
                 if (activeLyric >= 0)
                 {
@@ -832,7 +857,11 @@ namespace DockIsland
 
         void AdvanceLyricMotion(long now)
         {
-            UpdateLyricHighlight();
+            if (lyricScrollFrame != 0 || now - lastLyricHighlightCheck >= Stopwatch.Frequency / 12)
+            {
+                lastLyricHighlightCheck = now;
+                UpdateLyricHighlight();
+            }
             if (lyricFollowAfter != 0 && now >= lyricFollowAfter && !lyricsScroll.AreAnyTouchesCapturedWithin)
             {
                 lyricFollowAfter = 0;

@@ -306,6 +306,13 @@ namespace DockIsland
             else Summon(lastTool);
         }
 
+        double ToolsWidthFor(string targetPage)
+        {
+            if (targetPage == "Notes") return NotesWidth;
+            if (targetPage == "Music" && spotifyWebViewOpen) return SpotifyMusicWidth;
+            return ToolsWidth;
+        }
+
         void SelectToolsPage()
         {
             bool active = IsToolsPage(page);
@@ -317,7 +324,12 @@ namespace DockIsland
             timerPane.Visibility = page == "Timer" ? Visibility.Visible : Visibility.Collapsed;
             alarmPane.Visibility = page == "Alarms" ? Visibility.Visible : Visibility.Collapsed;
             musicPane.Visibility = expanded && page == "Music" ? Visibility.Visible : Visibility.Collapsed;
-            if (musicPane.Visibility == Visibility.Visible) RenderMusicBookmark();
+            if (musicPane.Visibility == Visibility.Visible)
+            {
+                if (!testing && spotifyWebViewOpen && spotifyEmbeddedPlayer != null)
+                    spotifyEmbeddedPlayer.EnsureStarted();
+                RenderMusicBookmark();
+            }
             foreach (var tab in toolButtons)
             {
                 bool selected = tab.Key == page;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Windows.Media;
 
 namespace DockIsland
 {
@@ -14,7 +15,7 @@ namespace DockIsland
         MediaSessions savedControls;
         MediaState savedSessionTrack;
         MusicSource savedSessionSource;
-        SpotifyTabBridge spotifyTabBridge;
+        SpotifyEmbeddedPlayer spotifyEmbeddedPlayer;
         MediaSessions nativeSpotifySessions;
         MediaState nativeSpotifyTrack;
 
@@ -24,13 +25,18 @@ namespace DockIsland
             return source != null && source.Name == MusicSource.Spotify;
         }
 
-        static bool IsSpotifyTabTrack(MediaState state, SpotifyTabBridge.PlayingTrack spotify)
+        static bool IsEmbeddedSourceApp(string id)
+        {
+            return String.Equals(id, "msedgewebview2", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(id, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsEmbeddedSpotifyTrack(MediaState state, SpotifyEmbeddedPlayer.PlayingTrack spotify)
         {
             return state != null && !state.Video && spotify != null
-                && WindowsDesktop.BrowserProcess(state.SourceAppId) == spotify.Browser
                 && String.Equals((state.Title ?? "").Trim(), spotify.Title.Trim(), StringComparison.OrdinalIgnoreCase)
-                && !String.IsNullOrWhiteSpace(state.Artist)
-                && String.Equals(state.Artist.Trim(), spotify.Artist.Trim(), StringComparison.OrdinalIgnoreCase);
+                && (String.IsNullOrWhiteSpace(state.Artist) || String.IsNullOrWhiteSpace(spotify.Artist)
+                    || String.Equals(state.Artist.Trim(), spotify.Artist.Trim(), StringComparison.OrdinalIgnoreCase));
         }
 
         async Task RefreshNativeSpotifyAsync()
@@ -48,21 +54,27 @@ namespace DockIsland
         {
             if (!settings.Media) return null;
             var native = IsNativeSpotify(track) ? track : nativeSpotifyTrack;
-            var spotify = spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack;
+            var spotify = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
             if (spotify == null)
             {
                 var source = MusicSourceFor(track);
-                var web = track != null && !track.Video && WindowsDesktop.BrowserProcess(track.SourceAppId) != null
+                var embeddedFallback = track != null && !track.Video && IsEmbeddedSourceApp(track.SourceAppId)
                     && source != null && source.Name == MusicSource.Spotify ? track : null;
-                return web != null && (web.Playing || native == null || !native.Playing) ? web : native;
+                return embeddedFallback != null && (embeddedFallback.Playing || native == null || !native.Playing)
+                    ? embeddedFallback : native;
             }
             if (spotify.Playing != true && native != null && native.Playing) return native;
-            var matching = IsSpotifyTabTrack(track, spotify) ? track : null;
-            var saved = musicHistory.FirstOrDefault(song => song.Title == spotify.Title && song.Artist == spotify.Artist);
+            var matching = IsEmbeddedSpotifyTrack(track, spotify) ? track : null;
+            var saved = musicHistory.FirstOrDefault(song =>
+                String.Equals((song.Title ?? "").Trim(), spotify.Title.Trim(), StringComparison.OrdinalIgnoreCase)
+                && String.Equals((song.Artist ?? "").Trim(), spotify.Artist.Trim(), StringComparison.OrdinalIgnoreCase));
+            ImageSource cover = matching != null && matching.Artwork != null ? matching.Artwork
+                : (!String.IsNullOrEmpty(spotify.ArtworkUrl) && spotify.ArtworkUrl == cachedSpotifyArtUrl ? cachedSpotifyArt
+                : (saved == null ? null : saved.CoverImage));
             return new MediaState {
-                Title = spotify.Title, Artist = spotify.Artist, SourceAppId = spotify.Browser,
+                Title = spotify.Title, Artist = spotify.Artist, SourceAppId = "msedgewebview2",
                 Identity = matching == null ? spotify.Url : matching.Identity,
-                Artwork = matching != null && matching.Artwork != null ? matching.Artwork : saved == null ? null : saved.CoverImage,
+                Artwork = cover,
                 Playing = spotify.Playing == true, CanPrevious = spotify.CanPrevious || (matching != null && matching.CanPrevious),
                 CanNext = spotify.CanNext || (matching != null && matching.CanNext),
                 CanSeek = spotify.CanSeek || (matching != null && CanSeekPlayer(matching)),
@@ -72,29 +84,28 @@ namespace DockIsland
             };
         }
 
-        bool IsSpotifyWebTrack(MediaState state, SpotifyTabBridge.PlayingTrack spotify)
+        bool IsSpotifyWebTrack(MediaState state, SpotifyEmbeddedPlayer.PlayingTrack spotify)
         {
-            if (IsSpotifyTabTrack(state, spotify)) return true;
+            if (IsEmbeddedSpotifyTrack(state, spotify)) return true;
             var source = MusicSourceFor(state);
-            return state != null && !state.Video && WindowsDesktop.BrowserProcess(state.SourceAppId) != null
-                && source != null && source.Name == MusicSource.Spotify;
+            return state != null && !state.Video && source != null && source.Name == MusicSource.Spotify
+                && (IsEmbeddedSourceApp(state.SourceAppId) || state.Identity == browserMusicIdentity);
         }
 
         MediaState CallSpotifyTrack()
         {
             if (incomingCall == null || !incomingCall.Connected || !settings.Media) return null;
             if (IsNativeSpotify(track)) return track;
-            var tab = spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack;
-            if (IsSpotifyTabTrack(track, tab) || (track == null && tab != null)) return SpotifyMusicTrack();
-            return IsSpotifyWebTrack(track, tab) ? track : null;
+            var embedded = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+            if (IsEmbeddedSpotifyTrack(track, embedded) || (track == null && embedded != null)) return SpotifyMusicTrack();
+            return IsSpotifyWebTrack(track, embedded) ? track : null;
         }
 
         bool CanSeekPlayer(MediaState active)
         {
+            var spotify = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
             return active != null && active.Duration > 0 && (active.CanSeek
-                || IsSpotifyWebTrack(active, spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack)
-                || (spotifyTabBridge != null && !active.Video && WindowsDesktop.BrowserProcess(active.SourceAppId) != null
-                    && !String.IsNullOrWhiteSpace(active.Title) && !String.IsNullOrWhiteSpace(active.Artist)));
+                || IsSpotifyWebTrack(active, spotify));
         }
 
         async Task SeekPlayerAsync(bool lyricsStyle, double seconds)
@@ -103,22 +114,21 @@ namespace DockIsland
             var active = music ? RegularPlayerTrack : track;
             if (testing || !CanSeekPlayer(active) || (music && continuingMusic)) return;
             seconds = Math.Max(0, Math.Min(active.Duration, seconds));
-            var spotify = spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack;
-            bool browserSession = WindowsDesktop.BrowserProcess(active.SourceAppId) != null && !active.Video;
-            if (!music && !browserSession)
+            var spotify = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+            bool embeddedSession = IsEmbeddedSpotifyTrack(active, spotify) || IsEmbeddedSourceApp(active.SourceAppId);
+            if (!music && !embeddedSession)
             {
                 await MediaCommand("TryChangePlaybackPositionAsync", seconds);
                 return;
             }
             try
             {
-                if (browserSession && spotifyTabBridge != null
-                    && await spotifyTabBridge.SeekAsync(active, IsSpotifyTabTrack(active, spotify) ? spotify : null, seconds) == "controlled") return;
-                if (browserSession && await WindowsDesktop.TrySeekSpotifyWebAsync(active, seconds)) return;
+                if (embeddedSession && spotifyEmbeddedPlayer != null
+                    && await spotifyEmbeddedPlayer.ControlAsync("seek", seconds) == "controlled") return;
 
                 var controls = new MediaSessions();
                 var confirmed = await controls.FindSessionAsync(state => state.Identity == active.Identity
-                    && (!music || IsNativeSpotify(state) || IsSpotifyWebTrack(state, spotify)));
+                    && (!music || IsNativeSpotify(state) || IsEmbeddedSourceApp(state.SourceAppId)));
                 if (confirmed != null && confirmed.CanSeek
                     && await controls.ControlAsync("TryChangePlaybackPositionAsync", seconds)) return;
                 if (music) musicStatus.Text = "Spotify couldn’t change the playback position.";
@@ -134,61 +144,61 @@ namespace DockIsland
         {
             if (testing || continuingMusic || !settings.Media) return;
             var active = RegularPlayerTrack;
-            var spotify = spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack;
+            var spotify = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
             bool native = IsNativeSpotify(active);
-            bool reportedTab = spotify != null && active != null && !native
-                && (active.Identity == spotify.Url || IsSpotifyTabTrack(active, spotify));
-            bool browser = reportedTab || IsSpotifyWebTrack(active, spotify);
+            bool embedded = !native && (IsEmbeddedSpotifyTrack(active, spotify)
+                || (active != null && IsEmbeddedSourceApp(active.SourceAppId)));
             bool duringCall = incomingCall != null && incomingCall.Connected;
             continuingMusic = true;
             musicStatus.Text = "";
             RenderMusicBookmark();
             try
             {
-                if (duringCall && reportedTab
-                    && await spotifyTabBridge.ControlAsync(action, existingTabOnly: true) == "controlled") return;
-                if (native || browser)
+                if (embedded && spotifyEmbeddedPlayer != null
+                    && await spotifyEmbeddedPlayer.ControlAsync(action) == "controlled") return;
+                if (native)
                 {
                     bool playback = action == "resume" || action == "pause";
                     bool play = action == "resume";
                     var controls = new MediaSessions();
-                    var confirmed = await controls.FindSessionAsync(state => native ? IsNativeSpotify(state)
-                        : state.Identity == active.Identity && IsSpotifyWebTrack(state, spotify));
+                    var confirmed = await controls.FindSessionAsync(IsNativeSpotify);
                     if (confirmed != null)
                     {
-                        // A verified Spotify session can handle the same commands used by the hover player.
-                        // If Windows already sees the opposite state from the click, let Spotify's page confirm it.
                         bool accepted = playback
                             ? confirmed.Playing != play && await controls.SetPlaybackConfirmedAsync(play, false)
                             : await controls.ControlAsync(action == "previous" ? "TrySkipPreviousAsync" : "TrySkipNextAsync", 0);
                         if (accepted) return;
                     }
-                    if (browser && await WindowsDesktop.TryControlSpotifyWebAsync(active, action)) return;
-                    if (native)
-                    {
-                        if (!playback || confirmed == null || confirmed.Playing != play)
-                            musicStatus.Text = "Spotify couldn’t change playback.";
-                        return;
-                    }
+                    if (!playback || confirmed == null || confirmed.Playing != play)
+                        musicStatus.Text = "Spotify couldn’t change playback.";
+                    return;
                 }
-                if (duringCall && reportedTab)
+                if (duringCall && embedded)
                 {
                     musicStatus.Text = "Spotify couldn’t change playback.";
                     return;
                 }
-                if (spotifyTabBridge == null) spotifyTabBridge = SpotifyTabBridge.Start();
-                bool existingTabOnly = duringCall && active != null;
-                var result = await spotifyTabBridge.ControlAsync(action, existingTabOnly: existingTabOnly);
-                if (!existingTabOnly && action == "resume" && result == "disconnected" && !HasBrowserWindow())
+                if (spotifyEmbeddedPlayer == null)
                 {
-                    WindowsDesktop.Open("https://open.spotify.com/");
-                    result = await spotifyTabBridge.ControlAsync(action, true);
+                    musicStatus.Text = "Open the Music tab to sign in to Spotify.";
+                    return;
                 }
-                if (result == "disconnected" || result == "closed")
-                    musicStatus.Text = "Enable or reload the MyDock Spotify Tab extension.";
-                else if (result != "controlled")
-                    musicStatus.Text = action == "resume" ? "Choose a song in Spotify Web to start playback." : "Spotify couldn’t change playback.";
+                spotifyEmbeddedPlayer.EnsureStarted();
+                var result = await spotifyEmbeddedPlayer.ControlAsync(action);
+                if (result != "controlled")
+                {
+                    if (!spotifyEmbeddedPlayer.IsLoggedIn)
+                    {
+                        SetSpotifyWebMode(true);
+                        musicStatus.Text = "Log in to your Spotify account above to play music.";
+                    }
+                    else
+                    {
+                        musicStatus.Text = action == "resume" ? "Choose a song in Spotify above to start playback." : "Spotify couldn’t change playback.";
+                    }
+                }
             }
+            catch (InvalidOperationException error) { musicStatus.Text = error.Message; }
             catch (Exception) { musicStatus.Text = "Spotify playback is unavailable."; }
             finally
             {
@@ -200,198 +210,72 @@ namespace DockIsland
 
         async Task StartSavedMusicAsync(MusicBookmark song, int request)
         {
-            if (song.Provider == MusicSource.Spotify)
-            {
-                await StartSavedSpotifyAsync(song, request);
-                return;
-            }
-            if (savedControls != null && savedSessionTrack != null && savedSessionSource != null
-                && song.Matches(savedSessionTrack, savedSessionSource) && (track == null || !track.Playing))
-            {
-                var pinned = await savedControls.ReadAttachedAsync();
-                if (pinned != null && song.Matches(pinned, savedSessionSource)
-                    && (pinned.Playing || await ResumeBookmarkedTrackAsync(savedControls, pinned, song)))
-                {
-                    savedSessionTrack = await savedControls.ReadAttachedAsync() ?? pinned;
-                    return;
-                }
-            }
-            var controls = new MediaSessions();
-            MediaState previous = null;
-            try { previous = await controls.ReadAsync(); }
-            catch (Exception) { }
-            if (request != savedPlaybackRequest) return;
-            if (await MatchesMusicAsync(song, previous))
-            {
-                if (previous.Playing || await ResumeBookmarkedTrackAsync(controls, previous, song))
-                {
-                    AttachSavedControls(controls, previous, MusicSourceFor(previous) ?? MusicSource.FromAddress(song.TrackUrl));
-                    return;
-                }
-            }
-            if (request != savedPlaybackRequest) return;
-            var button = await WindowsDesktop.FindSavedSongPlayAsync(song);
-            if (request != savedPlaybackRequest) return;
-            if (button == null && String.IsNullOrEmpty(song.TrackUrl))
-            {
-                await OpenSavedMusicAsync(song);
-                musicStatus.Text = "No direct link was saved. Choose the song in " + song.Provider + " to play it.";
-                return;
-            }
-            // Recheck before stopping anything. A browser lookup can complete after the user changes tracks.
-            MediaState current = null;
-            try { current = await controls.ReadAsync(); }
-            catch (Exception) { }
-            if (request != savedPlaybackRequest) return;
-            bool pausedPrevious = false;
-            if (previous != null && current != null && current.Identity == previous.Identity && current.Playing)
-            {
-                try { pausedPrevious = await controls.ControlAsync("TryPauseAsync", 0); }
-                catch (Exception) { }
-            }
-
-            savedPlayerSong = song;
-            try
-            {
-                if (request != savedPlaybackRequest) return;
-                bool sentPlay = button != null && await WindowsDesktop.InvokeSavedSongPlayAsync(button);
-                if (request != savedPlaybackRequest) return;
-                bool opened = false;
-                if (!sentPlay) { await OpenSavedMusicAsync(song); opened = true; }
-                for (int attempt = 0; attempt < 12; attempt++)
-                {
-                    await Task.Delay(650);
-                    if (request != savedPlaybackRequest) return;
-                    var active = await controls.FindSavedTrackAsync(song);
-                    if (await ConfirmStartedSongAsync(song, controls, active)) return;
-                    if (!opened && attempt == 3)
-                    {
-                        await OpenSavedMusicAsync(song);
-                        opened = true;
-                        sentPlay = false;
-                    }
-                    if (sentPlay || String.IsNullOrEmpty(song.TrackUrl)) continue;
-                    button = await WindowsDesktop.FindSavedSongPlayAsync(song);
-                    if (request != savedPlaybackRequest) return;
-                    if (button != null) sentPlay = await WindowsDesktop.InvokeSavedSongPlayAsync(button);
-                }
-                musicStatus.Text = "Couldn’t start the song. Press Play in " + song.Provider + ".";
-            }
-            catch (Exception) { musicStatus.Text = "Couldn’t start the saved song in " + song.Provider + "."; }
-            if (pausedPrevious) await RestorePreviousMusicAsync(controls, previous);
+            await StartSavedSpotifyAsync(song, request);
         }
 
         async Task StartSavedSpotifyAsync(MusicBookmark song, int request)
         {
-            var tab = spotifyTabBridge == null ? null : spotifyTabBridge.CurrentTrack;
-            if (incomingCall != null && incomingCall.Connected && tab != null
-                && song.Matches(SpotifyMusicTrack(), MusicSource.FromAddress(tab.Url) ?? MusicSource.FromAddress("https://open.spotify.com/"))
-                && (tab.Playing == true || await spotifyTabBridge.ControlAsync("resume", existingTabOnly: true) == "controlled"))
+            var embedded = spotifyEmbeddedPlayer == null ? null : spotifyEmbeddedPlayer.CurrentTrack;
+            if (incomingCall != null && incomingCall.Connected && embedded != null
+                && song.Matches(SpotifyMusicTrack(), MusicSource.FromAddress(embedded.Url) ?? MusicSource.FromAddress("https://open.spotify.com/"))
+                && (embedded.Playing == true || await spotifyEmbeddedPlayer.ControlAsync("resume") == "controlled"))
             {
                 if (request == savedPlaybackRequest) savedPlayerSong = song;
                 return;
             }
-            var controls = new MediaSessions();
-            var active = await controls.FindSessionAsync(state => IsNativeSpotify(state) && song.Matches(state));
-            if (request != savedPlaybackRequest) return;
-            if (active != null)
+            if (nativeSpotifyTrack != null || IsNativeSpotify(track) || spotifyEmbeddedPlayer == null || !spotifyEmbeddedPlayer.IsReady)
             {
-                if (active.Playing) return;
-                if (await controls.SetPlaybackConfirmedAsync(true, false))
+                var controls = new MediaSessions();
+                var active = await controls.FindSessionAsync(state => IsNativeSpotify(state) && song.Matches(state));
+                if (request != savedPlaybackRequest) return;
+                if (active != null)
                 {
-                    savedPlayerSong = song;
-                    AttachSavedControls(controls, await controls.ReadAttachedAsync() ?? active,
-                        MusicSourceFor(active) ?? MusicSource.FromAddress("https://open.spotify.com/"));
-                    return;
+                    if (active.Playing) return;
+                    if (await controls.SetPlaybackConfirmedAsync(true, false))
+                    {
+                        savedPlayerSong = song;
+                        AttachSavedControls(controls, await controls.ReadAttachedAsync() ?? active,
+                            MusicSourceFor(active) ?? MusicSource.FromAddress("https://open.spotify.com/"));
+                        return;
+                    }
                 }
             }
 
-            if (spotifyTabBridge == null) spotifyTabBridge = SpotifyTabBridge.Start();
-            var result = await spotifyTabBridge.PlayAsync(song);
-            if (request != savedPlaybackRequest) return;
-            if (result == "closed" || (result == "disconnected" && !HasBrowserWindow()))
+            if (spotifyEmbeddedPlayer == null)
             {
-                string destination = String.IsNullOrWhiteSpace(song.Artist) && !String.IsNullOrEmpty(song.TrackUrl)
-                    ? song.TrackUrl : MusicSource.SearchUrl(MusicSource.Spotify, song.Title, song.Artist);
-                WindowsDesktop.Open(destination);
-                result = await spotifyTabBridge.PlayAsync(song, true);
-                if (request != savedPlaybackRequest) return;
+                musicStatus.Text = "Built-in Spotify player is unavailable.";
+                return;
             }
-            if (result == "playing" || result == "played")
+            spotifyEmbeddedPlayer.EnsureStarted();
+            if (spotifyEmbeddedPlayer.RuntimeMissing)
+            {
+                SetSpotifyWebMode(true);
+                musicStatus.Text = spotifyEmbeddedPlayer.StatusError;
+                return;
+            }
+            var result = await spotifyEmbeddedPlayer.PlayAsync(song);
+            if (request != savedPlaybackRequest) return;
+            if (result != null && (result.Status == "playing" || result.Status == "clicked"))
             {
                 savedPlayerSong = song;
-                var current = await controls.FindSavedTrackAsync(song);
-                for (int attempt = 0; (current == null || !current.Playing) && attempt < 4; attempt++)
+                if (!String.IsNullOrEmpty(result.TrackUrl) && song.TrackUrl != result.TrackUrl)
                 {
-                    await Task.Delay(250);
-                    if (request != savedPlaybackRequest) return;
-                    current = await controls.FindSavedTrackAsync(song);
-                }
-                if (current != null && current.Playing && !current.Video)
-                {
-                    var source = MusicSource.FromAddress("https://open.spotify.com/");
-                    if (track != null && track.Identity == current.Identity)
-                    {
-                        browserMusicIdentity = current.Identity;
-                        browserMusic = source;
-                    }
-                    AttachSavedControls(controls, current, source);
-                    RememberMusic(current, source);
+                    song.TrackUrl = result.TrackUrl;
+                    PersistMusicHistory();
                 }
                 return;
             }
-            if (result == "disconnected")
-                musicStatus.Text = "Enable or reload the MyDock Spotify Tab extension.";
-            else if (result == "tab" || result == "closed")
-                musicStatus.Text = "Keep one Spotify Web tab open to play saved songs.";
+            if (!spotifyEmbeddedPlayer.IsLoggedIn)
+            {
+                SetSpotifyWebMode(true);
+                spotifyEmbeddedPlayer.OpenLogin();
+                musicStatus.Text = "Log in to your Spotify account to play songs here.";
+            }
             else
-                musicStatus.Text = "Spotify couldn’t play this saved song.";
-        }
-
-        static bool HasBrowserWindow()
-        {
-            var processes = Process.GetProcesses();
-            try
             {
-                foreach (var process in processes)
-                {
-                    try
-                    {
-                        if (WindowsDesktop.BrowserProcess(process.ProcessName) != null
-                            && process.MainWindowHandle != IntPtr.Zero) return true;
-                    }
-                    catch (InvalidOperationException) { }
-                }
+                SetSpotifyWebMode(true);
+                musicStatus.Text = "Press Play in Spotify above if playback did not start automatically.";
             }
-            finally { foreach (var process in processes) process.Dispose(); }
-            return false;
-        }
-
-        async Task<bool> ConfirmStartedSongAsync(MusicBookmark song, MediaSessions controls, MediaState active)
-        {
-            if (!song.Matches(active)) return false;
-            var source = MusicSourceFor(active);
-            if (source == null && !active.Video && WindowsDesktop.BrowserProcess(active.SourceAppId) != null)
-            {
-                // A direct link was dispatched to this source. Windows may report the new song
-                // before its browser tab exposes updated accessibility metadata.
-                source = MusicSource.FromAddress(song.TrackUrl);
-            }
-            if (source == null)
-            {
-                if (!await MatchesMusicAsync(song, active)) return false;
-                source = MusicSourceFor(active) ?? MusicSource.FromAddress(song.TrackUrl);
-            }
-            if (source == null || !song.Matches(active, source)
-                || !await ResumeBookmarkedTrackAsync(controls, active, song)) return false;
-            var confirmed = await controls.ReadAttachedAsync() ?? active;
-            AttachSavedControls(controls, confirmed, source);
-            if (track != null && track.Identity == confirmed.Identity && WindowsDesktop.BrowserProcess(track.SourceAppId) != null)
-            {
-                browserMusicIdentity = track.Identity;
-                browserMusic = source;
-            }
-            return true;
         }
 
         MusicBookmark NeighborSavedSong(MusicBookmark current, int offset)

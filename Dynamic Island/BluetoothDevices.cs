@@ -131,11 +131,20 @@ namespace DockIsland
             var id = (string)updateType.GetProperty("Id").GetValue(update);
             var bag = (IReadOnlyDictionary<string, object>)updateType.GetProperty("Properties").GetValue(update);
             int? battery = ReadBattery(bag);
+            var address = NormalizeAddress(Property(bag, AddressProperty) as string);
             lock (endpoints)
             {
                 BluetoothAccessory device;
-                if (battery.HasValue && endpoints.TryGetValue(id, out device))
-                    endpoints[id] = new BluetoothAccessory { Id = device.Id, Name = device.Name, Address = device.Address, Battery = battery };
+                if ((battery.HasValue || address != null) && endpoints.TryGetValue(id, out device))
+                {
+                    string resolvedAddress = address ?? device.Address;
+                    endpoints[id] = new BluetoothAccessory {
+                        Id = resolvedAddress ?? device.Id,
+                        Name = device.Name,
+                        Address = resolvedAddress,
+                        Battery = battery ?? device.Battery
+                    };
+                }
             }
         }
 

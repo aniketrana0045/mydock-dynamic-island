@@ -185,16 +185,17 @@ namespace DockIsland
         {
             while (!stopped)
             {
+                int waitSteps = 15;
                 try { AudioVolume.WithDefaultDevice(device => { CaptureDevice(device); return true; }); }
                 catch (COMException) { }
-                catch (NotSupportedException) { }
+                catch (NotSupportedException) { waitSteps = 80; }
                 finally
                 {
                     capturing = false;
                     levels = SpectrumAnalyzer.Silence;
                     compactBands = SpectrumAnalyzer.Silence.Bands;
                 }
-                for (int i = 0; i < 15 && !stopped; i++) Thread.Sleep(25);
+                for (int i = 0; i < waitSteps && !stopped; i++) Thread.Sleep(25);
             }
         }
 
@@ -245,10 +246,12 @@ namespace DockIsland
             {
                 uint pending;
                 capture.GetNextPacketSize(out pending);
+                bool anyAudio = false;
                 while (!stopped && pending > 0)
                 {
                     IntPtr samples;
                     uint frames, flags;
+                    bool silent;
                     capture.GetBuffer(out samples, out frames, out flags, IntPtr.Zero, IntPtr.Zero);
                     try
                     {
@@ -259,34 +262,42 @@ namespace DockIsland
                         }
                         if (frames > mix.SampleRate) throw new NotSupportedException("Unexpected audio packet size.");
                         int size = (int)frames * mix.FrameBytes;
-                        bool silent = (flags & SilentPacket) != 0 || samples == IntPtr.Zero;
-                        if (!silent)
+                        silent = (flags & SilentPacket) != 0 || samples == IntPtr.Zero;
+                        bool skipSilent = silent && levels == SpectrumAnalyzer.Silence && compactBands == SpectrumAnalyzer.Silence.Bands;
+                        if (!skipSilent)
                         {
-                            if (buffer.Length < size) buffer = new byte[size];
-                            Marshal.Copy(samples, buffer, 0, size);
-                        }
-                        for (int frame = 0; frame < size; frame += mix.FrameBytes)
-                        {
-                            float first = silent ? 0 : mix.Read(buffer, frame);
-                            float second = mix.Channels == 1 || silent ? first : mix.Read(buffer, frame + mix.SampleBytes);
-                            if (!silent && mix.Channels > 2)
+                            if (!silent)
                             {
-                                float surround = 0;
-                                for (int channel = 2; channel < mix.Channels; channel++)
-                                    surround += mix.Read(buffer, frame + channel * mix.SampleBytes);
-                                surround /= mix.Channels - 2;
-                                first += surround * .5f;
-                                second += surround * .5f;
+                                if (buffer.Length < size) buffer = new byte[size];
+                                Marshal.Copy(samples, buffer, 0, size);
                             }
-                            spectrum.Add(first, second);
-                            compactSpectrum.Add(first, second);
+                            for (int frame = 0; frame < size; frame += mix.FrameBytes)
+                            {
+                                float first = silent ? 0 : mix.Read(buffer, frame);
+                                float second = mix.Channels == 1 || silent ? first : mix.Read(buffer, frame + mix.SampleBytes);
+                                if (!silent && mix.Channels > 2)
+                                {
+                                    float surround = 0;
+                                    for (int channel = 2; channel < mix.Channels; channel++)
+                                        surround += mix.Read(buffer, frame + channel * mix.SampleBytes);
+                                    surround /= mix.Channels - 2;
+                                    first += surround * .5f;
+                                    second += surround * .5f;
+                                }
+                                spectrum.Add(first, second);
+                                compactSpectrum.Add(first, second);
+                            }
                         }
                     }
                     finally { capture.ReleaseBuffer(frames); }
-                    levels = spectrum.Levels;
-                    compactBands = compactSpectrum.Levels.Bands;
-                    receivedPackets = true;
-                    lastPacket = clock.ElapsedMilliseconds;
+                    if (!silent)
+                    {
+                        levels = spectrum.Levels;
+                        compactBands = compactSpectrum.Levels.Bands;
+                        receivedPackets = true;
+                        anyAudio = true;
+                        lastPacket = clock.ElapsedMilliseconds;
+                    }
                     capture.GetNextPacketSize(out pending);
                 }
                 long now = clock.ElapsedMilliseconds;
@@ -307,7 +318,7 @@ namespace DockIsland
                     });
                     if (!same) return;
                 }
-                Thread.Sleep(PollMilliseconds);
+                Thread.Sleep(anyAudio ? PollMilliseconds : 25);
             }
         }
 
